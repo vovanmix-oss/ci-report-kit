@@ -133,6 +133,14 @@ function parseXmlDocument(xml) {
           cursor2 = endDeclComment + 3;
           continue;
         }
+        if (!inQuote && src.startsWith("<?", cursor2)) {
+          const endDeclPi = src.indexOf("?>", cursor2 + 2);
+          if (endDeclPi === -1) {
+            throw new Error("Unterminated XML processing instruction inside declaration");
+          }
+          cursor2 = endDeclPi + 2;
+          continue;
+        }
         const ch = src[cursor2];
         if (inQuote) {
           if (ch === inQuote) inQuote = null;
@@ -894,6 +902,21 @@ function validateSarifLog(input) {
         errors.push({ instancePath: `${runPath}/artifacts`, message: "artifacts must be an array when present" });
       } else {
         artifactsList = artifacts;
+        artifacts.forEach((artItem, aIdx) => {
+          const artPath = `${runPath}/artifacts/${aIdx}`;
+          if (!isPlainObject(artItem)) {
+            errors.push({ instancePath: artPath, message: "artifact must be an object" });
+            return;
+          }
+          const loc = artItem["location"];
+          if (loc !== void 0) {
+            if (!isPlainObject(loc)) {
+              errors.push({ instancePath: `${artPath}/location`, message: "artifact.location must be an object" });
+            } else if (loc["uri"] !== void 0 && (typeof loc["uri"] !== "string" || loc["uri"].trim().length === 0)) {
+              errors.push({ instancePath: `${artPath}/location/uri`, message: "artifact.location.uri must be a non-empty string when present" });
+            }
+          }
+        });
       }
     }
     const results = run["results"];
@@ -1097,7 +1120,8 @@ function mergeSarifLogs(logs, options) {
   const mergedRuns = /* @__PURE__ */ new Map();
   for (const log of logs) {
     for (const run of log.runs) {
-      const driverKey = `${run.tool.driver.name}::${run.tool.driver.version ?? ""}`;
+      const effectiveColumnKind = run.columnKind ?? "utf16CodeUnits";
+      const driverKey = `${run.tool.driver.name}::${run.tool.driver.version ?? ""}::${effectiveColumnKind}`;
       let state = mergedRuns.get(driverKey);
       if (!state) {
         const { rules: _ignoredRules, ...driverMeta } = run.tool.driver;
@@ -1142,11 +1166,13 @@ function mergeSarifLogs(logs, options) {
         }
       }
       for (const art of run.artifacts ?? []) {
-        const uri = art.location.uri;
+        const uri = art?.location?.uri;
         if (uri && !state.artifactsMap.has(uri)) {
           const idx = state.artifactsMap.size;
           const cloned = structuredClone(art);
-          cloned.location.index = idx;
+          if (cloned.location) {
+            cloned.location.index = idx;
+          }
           state.artifactsMap.set(uri, { index: idx, artifact: cloned });
         }
       }
@@ -1167,7 +1193,7 @@ function mergeSarifLogs(logs, options) {
         for (const loc of res.locations ?? []) {
           const artLoc = loc.physicalLocation?.artifactLocation;
           if (artLoc && !artLoc.uri && artLoc.index !== void 0) {
-            const indexedUri = run.artifacts?.[artLoc.index]?.location.uri;
+            const indexedUri = run.artifacts?.[artLoc.index]?.location?.uri;
             if (indexedUri) artLoc.uri = indexedUri;
           }
           if (artLoc?.uri) {

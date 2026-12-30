@@ -181,6 +181,14 @@ export function parseXmlDocument(xml: string): XmlNode {
           cursor = endDeclComment + 3;
           continue;
         }
+        if (!inQuote && src.startsWith('<?', cursor)) {
+          const endDeclPi = src.indexOf('?>', cursor + 2);
+          if (endDeclPi === -1) {
+            throw new Error('Unterminated XML processing instruction inside declaration');
+          }
+          cursor = endDeclPi + 2;
+          continue;
+        }
         const ch = src[cursor]!;
         if (inQuote) {
           if (ch === inQuote) inQuote = null;

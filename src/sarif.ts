@@ -325,6 +325,21 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
         errors.push({ instancePath: `${runPath}/artifacts`, message: 'artifacts must be an array when present' });
       } else {
         artifactsList = artifacts;
+        artifacts.forEach((artItem, aIdx) => {
+          const artPath = `${runPath}/artifacts/${aIdx}`;
+          if (!isPlainObject(artItem)) {
+            errors.push({ instancePath: artPath, message: 'artifact must be an object' });
+            return;
+          }
+          const loc = artItem['location'];
+          if (loc !== undefined) {
+            if (!isPlainObject(loc)) {
+              errors.push({ instancePath: `${artPath}/location`, message: 'artifact.location must be an object' });
+            } else if (loc['uri'] !== undefined && (typeof loc['uri'] !== 'string' || loc['uri'].trim().length === 0)) {
+              errors.push({ instancePath: `${artPath}/location/uri`, message: 'artifact.location.uri must be a non-empty string when present' });
+            }
+          }
+        });
       }
     }
 
@@ -584,7 +599,8 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
 
   for (const log of logs) {
     for (const run of log.runs) {
-      const driverKey = `${run.tool.driver.name}::${run.tool.driver.version ?? ''}`;
+      const effectiveColumnKind = run.columnKind ?? 'utf16CodeUnits';
+      const driverKey = `${run.tool.driver.name}::${run.tool.driver.version ?? ''}::${effectiveColumnKind}`;
       let state = mergedRuns.get(driverKey);
       if (!state) {
         const { rules: _ignoredRules, ...driverMeta } = run.tool.driver;
@@ -632,11 +648,13 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       }
 
       for (const art of run.artifacts ?? []) {
-        const uri = art.location.uri;
+        const uri = art?.location?.uri;
         if (uri && !state.artifactsMap.has(uri)) {
           const idx = state.artifactsMap.size;
           const cloned = structuredClone(art);
-          cloned.location.index = idx;
+          if (cloned.location) {
+            cloned.location.index = idx;
+          }
           state.artifactsMap.set(uri, { index: idx, artifact: cloned });
         }
       }
@@ -666,7 +684,7 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
         for (const loc of res.locations ?? []) {
           const artLoc = loc.physicalLocation?.artifactLocation;
           if (artLoc && !artLoc.uri && artLoc.index !== undefined) {
-            const indexedUri = run.artifacts?.[artLoc.index]?.location.uri;
+            const indexedUri = run.artifacts?.[artLoc.index]?.location?.uri;
             if (indexedUri) artLoc.uri = indexedUri;
           }
           if (artLoc?.uri) {

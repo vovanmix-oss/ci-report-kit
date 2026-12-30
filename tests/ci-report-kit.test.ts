@@ -399,4 +399,64 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('handles artifacts without location, keeps distinct columnKind runs separate when merging, and skips PIs in DOCTYPE', () => {
+    const noLocLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'scanner', version: '1.0.0' } },
+          artifacts: [{} as any],
+          results: [
+            {
+              ruleId: 'R1',
+              message: { text: 'msg' },
+              locations: [{ physicalLocation: { artifactLocation: { index: 0 } } }],
+            },
+          ],
+        },
+      ],
+    };
+    expect(validateSarifLog(noLocLog).valid).toBe(true);
+    expect(() => mergeSarifLogs([noLocLog])).not.toThrow();
+
+    const badArtLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'scanner', version: '1.0.0' } },
+          artifacts: [{ location: { uri: '' } }],
+          results: [],
+        },
+      ],
+    };
+    expect(validateSarifLog(badArtLog).valid).toBe(false);
+
+    const logUcp = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'dup-tool', version: '1.0.0' } },
+          columnKind: 'unicodeCodePoints' as const,
+          results: [{ ruleId: 'R1', message: { text: 'ucp' }, locations: [{ physicalLocation: { artifactLocation: { uri: 'a.ts' }, region: { startLine: 1, startColumn: 5 } } }] }],
+        },
+      ],
+    };
+    const logUtf16 = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'dup-tool', version: '1.0.0' } },
+          columnKind: 'utf16CodeUnits' as const,
+          results: [{ ruleId: 'R2', message: { text: 'utf16' }, locations: [{ physicalLocation: { artifactLocation: { uri: 'b.ts' }, region: { startLine: 1, startColumn: 6 } } }] }],
+        },
+      ],
+    };
+    const mergedCols = mergeSarifLogs([logUcp, logUtf16]);
+    expect(mergedCols.runs).toHaveLength(2);
+    expect(mergedCols.runs.map((r) => r.columnKind).sort()).toEqual(['unicodeCodePoints', 'utf16CodeUnits']);
+
+    const parsed = parseJUnit('<!DOCTYPE testsuite [<?target > data?>]><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"><testcase name="t"/></testsuite>');
+    expect(parsed.suites[0]?.tests).toBe(1);
+  });
 });
