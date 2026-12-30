@@ -14,12 +14,18 @@ const LEVEL_RANK: Record<SarifLevel, number> = {
   none: 0,
 };
 
+const VALID_FAIL_ON_LEVELS = new Set(['error', 'warning', 'note']);
+
 /**
  * Converts an OASIS SARIF 2.1.0 log into a spec-compliant JUnit XML report model
  * so CI dashboards without native SARIF viewers surface static analysis failures.
  */
 export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUnitTestSuites {
-  const thresholdRank = LEVEL_RANK[options?.failOnLevel ?? 'warning'];
+  const failOn = options?.failOnLevel ?? 'warning';
+  if (!VALID_FAIL_ON_LEVELS.has(failOn)) {
+    throw new RangeError(`Invalid failOnLevel "${String(failOn)}"; expected "error", "warning", or "note"`);
+  }
+  const thresholdRank = LEVEL_RANK[failOn];
   const includePassing = options?.includePassingRules ?? true;
   const builder = new JUnitBuilder('SARIF Static Analysis');
 
@@ -151,14 +157,15 @@ export function junitToSarif(
           }
         }
 
+        const message = item.message || `Test failed: ${tc.name}`;
         builder.addFinding({
           ruleId,
           level: 'error',
-          message: item.message || `Test failed: ${tc.name}`,
+          message,
           ...(file ? { file } : {}),
           ...(startLine !== undefined ? { startLine } : {}),
           ...(startColumn !== undefined ? { startColumn } : {}),
-          ...(item.details ? { lineContentForFingerprint: `${ruleId}:${item.message}` } : {}),
+          lineContentForFingerprint: `${ruleId}:${message}`,
         });
       }
     }

@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { junitToSarif, sarifToJUnit } from './convert.js';
 import { mergeJUnitReports, parseJUnit, serializeJUnit } from './junit.js';
 import { readJUnitFile, readSarifFile, writeJUnitFile, writeSarifFile } from './node.js';
@@ -80,9 +83,12 @@ export async function runCli(argv: string[]): Promise<number> {
         const { inputs, output, flags } = parseIoArgs(rest);
         const input = inputs[0];
         if (!input) throw new Error('sarif-to-junit requires an input SARIF file');
-        const failOn = (flags['fail-on'] as 'error' | 'warning' | 'note' | undefined) ?? 'warning';
+        const rawFailOn = flags['fail-on'] ?? 'warning';
+        if (rawFailOn !== 'error' && rawFailOn !== 'warning' && rawFailOn !== 'note') {
+          throw new Error(`Invalid --fail-on value "${rawFailOn}"; expected error, warning, or note`);
+        }
         const sarif = await readSarifFile(input);
-        const junit = sarifToJUnit(sarif, { failOnLevel: failOn });
+        const junit = sarifToJUnit(sarif, { failOnLevel: rawFailOn });
         if (output) {
           await writeJUnitFile(output, junit);
         } else {
@@ -148,7 +154,16 @@ function parseIoArgs(args: string[]): {
   return { inputs, output, flags };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+
+if (isDirectCliExecution(import.meta.url, process.argv[1])) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

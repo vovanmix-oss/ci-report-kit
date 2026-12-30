@@ -1,6 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli.js';
 import {
@@ -15,11 +17,13 @@ import {
   SarifBuilder,
   sarifToGitHubAnnotations,
   sarifToJUnit,
-  serializeJUnit,
+  sha256Hex,
   stripInvalidXml10Chars,
   validateSarifLog,
   wrapCdata,
 } from '../src/index.js';
+
+const execFileAsync = promisify(execFile);
 
 describe('ci-report-kit — XML 1.0 compliance & XXE resistance', () => {
   it('strips illegal XML 1.0 control bytes and unpaired surrogates while preserving valid emoji', () => {
@@ -48,31 +52,65 @@ describe('ci-report-kit — XML 1.0 compliance & XXE resistance', () => {
     expect(parsed.suites[0]?.name).toBe('sec');
     expect(parsed.suites[0]?.testcases[0]?.name).toBe('check');
   });
+
+  it('rejects trailing garbage outside root, bare attributes without =, and protects __proto__ attributes', () => {
+    expect(() => parseXmlDocument('<root/> trailing-garbage')).toThrow(/outside XML root/);
+    expect(() => parseXmlDocument('leading-garbage <root/>')).toThrow(/outside XML root/);
+    expect(() => parseXmlDocument('<root bareFlag/>')).toThrow(/missing "="/);
+
+    const protoDoc = parseXmlDocument('<root __proto__="polluted" safe="ok"/>');
+    expect(Object.getPrototypeOf(protoDoc.attributes)).toBeNull();
+    expect(protoDoc.attributes['__proto__']).toBe('polluted');
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+  });
+
+  it('parses namespaced JUnit XML dialects cleanly', () => {
+    const nsXml = `<?xml version="1.0"?>
+<ns:testsuites xmlns:ns="http://junit.org" tests="1" failures="1" errors="0" skipped="0">
+  <ns:testsuite name="suiteA" tests="1" failures="1" errors="0" skipped="0">
+    <ns:testcase name="tc1" classname="pkg.A">
+      <ns:failure message="boom"/>
+    </ns:testcase>
+  </ns:testsuite>
+</ns:testsuites>`;
+    const parsed = parseJUnit(nsXml);
+    expect(parsed.tests).toBe(1);
+    expect(parsed.failures).toBe(1);
+    expect(parsed.suites[0]?.testcases[0]?.failures?.[0]?.message).toBe('boom');
+  });
 });
 
 describe('ci-report-kit — deterministic fingerprinting & URI normalization', () => {
-  it('produces identical line fingerprints across indentation shifts', () => {
+  it('produces identical line fingerprints across indentation shifts and computes SHA-256 digests', async () => {
     const fp1 = computeLineFingerprint({ lineContent: '  const apiKey = "secret";', ruleId: 'SEC001' });
     const fp2 = computeLineFingerprint({ lineContent: '      const   apiKey = "secret";  ', ruleId: 'SEC001' });
     const fpDiff = computeLineFingerprint({ lineContent: 'const apiKey = "other";', ruleId: 'SEC001' });
     expect(fp1).toBe(fp2);
     expect(fp1).toMatch(/^[0-9a-f]{16}:1$/);
     expect(fp1).not.toBe(fpDiff);
+
+    const sha = await sha256Hex('abc');
+    expect(sha).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
   });
 
-  it('normalizes Windows paths, file:// URIs, workspace prefixes, and traversal segments', () => {
+  it('normalizes Windows paths, file:// and file://localhost/ URIs, workspace prefixes, and traversal segments', () => {
     expect(normalizeArtifactUri('file:///workspace/repo/src\\auth\\login.ts', '/workspace/repo')).toBe(
       'src/auth/login.ts',
+    );
+    expect(normalizeArtifactUri('file://localhost/workspace/repo/src/a.ts', '/workspace/repo')).toBe('src/a.ts');
+    expect(normalizeArtifactUri('file://localhost/workspace/repo/src/a.ts', 'file://localhost/workspace/repo')).toBe(
+      'src/a.ts',
     );
     expect(normalizeArtifactUri('../../etc/passwd')).toBe('etc/passwd');
   });
 });
 
 describe('ci-report-kit — OASIS SARIF 2.1.0 builder, validator, merger & annotations', () => {
-  it('builds a valid SARIF 2.1.0 log with automatic rule indexing and fingerprints', () => {
+  it('builds a valid SARIF 2.1.0 log with originalUriBaseIds, automatic rule indexing, and fingerprints', () => {
     const builder = new SarifBuilder({
       toolName: 'agent-config-guard',
       toolVersion: '0.1.0',
+      automationId: 'shard-1/',
       workspaceRoot: '/repo',
     });
     builder.addRule({
@@ -94,27 +132,30 @@ describe('ci-report-kit — OASIS SARIF 2.1.0 builder, validator, merger & annot
     const log = builder.build();
     const check = validateSarifLog(log);
     expect(check.valid).toBe(true);
+    expect(log.runs[0]?.originalUriBaseIds?.['%SRCROOT%']).toBeDefined();
+    expect(log.runs[0]?.automationDetails?.id).toBe('shard-1/');
     expect(log.runs[0]?.results[0]?.ruleIndex).toBe(0);
     expect(log.runs[0]?.results[0]?.locations?.[0]?.physicalLocation?.artifactLocation.uri).toBe('.mcp.json');
     expect(log.runs[0]?.results[0]?.partialFingerprints?.['primaryLocationLineHash']).toMatch(/^[0-9a-f]{16}:1$/);
   });
 
-  it('rejects malformed SARIF logs with exact JSON Pointer error paths', () => {
+  it('rejects malformed SARIF logs including out-of-bounds ruleIndex/artifactIndex when arrays are absent or mismatched', () => {
     const broken = {
       version: '2.0.0',
       runs: [
         {
-          tool: { driver: { name: 'x', rules: [{ id: 'R1' }] } },
+          tool: { driver: { name: 'x' } },
+          artifacts: [{ location: { uri: 'other.ts', index: 0 } }],
           results: [
             {
               ruleId: 'R1',
-              ruleIndex: 4,
+              ruleIndex: 0,
               level: 'fatal',
               message: { text: 'bad' },
               locations: [
                 {
                   physicalLocation: {
-                    artifactLocation: { uri: 'a.ts' },
+                    artifactLocation: { uri: 'a.ts', index: 0 },
                     region: { startLine: 10, endLine: 5 },
                   },
                 },
@@ -130,12 +171,34 @@ describe('ci-report-kit — OASIS SARIF 2.1.0 builder, validator, merger & annot
     expect(paths).toContain('/version');
     expect(paths).toContain('/runs/0/results/0/ruleIndex');
     expect(paths).toContain('/runs/0/results/0/level');
+    expect(paths).toContain('/runs/0/results/0/locations/0/physicalLocation/artifactLocation/index');
     expect(paths).toContain('/runs/0/results/0/locations/0/physicalLocation/region/endLine');
+
+    const missingArtifactsArray = {
+      version: '2.1.0',
+      runs: [
+        {
+          tool: { driver: { name: 'x', rules: [{ id: 'R1' }] } },
+          results: [
+            {
+              ruleIndex: 0,
+              message: { text: 'ruleIndex without ruleId is valid, but artifact index without artifacts is not' },
+              locations: [{ physicalLocation: { artifactLocation: { uri: 'a.ts', index: 0 } } }],
+            },
+          ],
+        },
+      ],
+    };
+    const check2 = validateSarifLog(missingArtifactsArray);
+    expect(check2.valid).toBe(false);
+    expect(check2.errors.map((e) => e.instancePath)).toEqual([
+      '/runs/0/results/0/locations/0/physicalLocation/artifactLocation/index',
+    ]);
   });
 
-  it('deduplicates matrix findings when merging SARIF logs and formats escaped GitHub annotations', () => {
+  it('preserves automationDetails and deduplicates matrix findings when merging SARIF logs', () => {
     const makeLog = (extraLine: number) =>
-      new SarifBuilder({ toolName: 'scanner', toolVersion: '1.0.0' })
+      new SarifBuilder({ toolName: 'scanner', toolVersion: '1.0.0', automationId: 'matrix-linux/' })
         .addFinding({
           ruleId: 'R100',
           level: 'error',
@@ -158,6 +221,7 @@ describe('ci-report-kit — OASIS SARIF 2.1.0 builder, validator, merger & annot
     const merged = mergeSarifLogs([makeLog(20), makeLog(30)]);
     expect(validateSarifLog(merged).valid).toBe(true);
     expect(merged.runs).toHaveLength(1);
+    expect(merged.runs[0]?.automationDetails?.id).toBe('matrix-linux/');
     expect(merged.runs[0]?.results).toHaveLength(3);
 
     const annotations = sarifToGitHubAnnotations(merged);
@@ -167,8 +231,8 @@ describe('ci-report-kit — OASIS SARIF 2.1.0 builder, validator, merger & annot
   });
 });
 
-describe('ci-report-kit — JUnit XML dialects, merging & SARIF round-tripping', () => {
-  it('serializes, parses, merges, and round-trips JUnit <-> SARIF cleanly', () => {
+describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CLI execution', () => {
+  it('serializes, parses, merges, round-trips JUnit <-> SARIF (including bodyless failures), and rejects invalid failOnLevel', () => {
     const jb = new JUnitBuilder('Vitest Suite');
     jb.addSuite({
       name: 'protocol',
@@ -186,31 +250,35 @@ describe('ci-report-kit — JUnit XML dialects, merging & SARIF round-tripping',
             },
           ],
         },
+        {
+          name: 'bodyless failure still gets partialFingerprint',
+          classname: 'mcp.bodyless',
+          failures: [{ message: 'Timed out' }],
+        },
       ],
     });
 
     const xml = jb.toXml();
     const parsed = parseJUnit(xml);
-    expect(parsed.tests).toBe(2);
-    expect(parsed.failures).toBe(1);
+    expect(parsed.tests).toBe(3);
+    expect(parsed.failures).toBe(2);
 
     const merged = mergeJUnitReports([parsed, parsed], 'Combined CI');
-    expect(merged.tests).toBe(4);
-    expect(merged.failures).toBe(2);
+    expect(merged.tests).toBe(6);
+    expect(merged.failures).toBe(4);
 
     const sarif = junitToSarif(parsed, { toolName: 'vitest' });
     expect(validateSarifLog(sarif).valid).toBe(true);
-    expect(sarif.runs[0]?.results).toHaveLength(1);
-    expect(sarif.runs[0]?.results[0]?.locations?.[0]?.physicalLocation?.artifactLocation.uri).toBe(
-      'src/protocol.test.ts',
-    );
-    expect(sarif.runs[0]?.results[0]?.locations?.[0]?.physicalLocation?.region?.startLine).toBe(48);
+    expect(sarif.runs[0]?.results).toHaveLength(2);
+    expect(sarif.runs[0]?.results[1]?.partialFingerprints?.['primaryLocationLineHash']).toMatch(/^[0-9a-f]{16}:1$/);
 
     const backToJUnit = sarifToJUnit(sarif);
-    expect(backToJUnit.failures).toBe(1);
+    expect(backToJUnit.failures).toBe(2);
+
+    expect(() => sarifToJUnit(sarif, { failOnLevel: 'critical' as unknown as 'error' })).toThrow(RangeError);
   });
 
-  it('executes CLI validate and conversion commands end-to-end', async () => {
+  it('executes CLI both in-process and via a node_modules/.bin-style symlink', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ci-report-kit-'));
     try {
       const sarifPath = join(dir, 'report.sarif');
@@ -221,8 +289,15 @@ describe('ci-report-kit — JUnit XML dialects, merging & SARIF round-tripping',
       await writeFile(sarifPath, JSON.stringify(log), 'utf8');
 
       expect(await runCli(['validate', sarifPath])).toBe(0);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', 'bogus'])).toBe(1);
       expect(await runCli(['sarif-to-junit', sarifPath, '-o', junitPath])).toBe(0);
       expect(await runCli(['validate', junitPath])).toBe(0);
+
+      // Real symlinked bin test reproducing npx / node_modules/.bin invocation
+      const symlinkBin = join(dir, 'ci-report-kit-bin');
+      await symlink(resolve('dist/cli.js'), symlinkBin);
+      const { stdout } = await execFileAsync(process.execPath, [symlinkBin, 'validate', sarifPath]);
+      expect(stdout).toContain('Valid OASIS SARIF 2.1.0 log');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

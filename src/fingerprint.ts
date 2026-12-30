@@ -54,35 +54,31 @@ export function computeLineFingerprint(input: LineFingerprintInput | string): st
   return `${fnv1a64Hex(payload)}:${scope}`;
 }
 
+function stripFileScheme(raw: string): string {
+  let s = raw.trim().replace(/^file:\/\/localhost(?=\/|$)/i, 'file://');
+  if (s.startsWith('file:///')) {
+    s = s.slice('file:///'.length);
+    if (!/^[A-Za-z]:/.test(s)) {
+      s = '/' + s;
+    }
+  } else if (s.startsWith('file://')) {
+    s = s.slice('file://'.length);
+  }
+  return s;
+}
+
 /**
  * Normalizes a filesystem path or file:// URI into a clean relative SARIF artifact URI.
  * - Converts Windows backslashes to forward slashes
  * - Strips optional workspaceRoot prefix
- * - Strips file:// scheme and leading ./ or /
+ * - Strips file:// and file://localhost/ schemes and leading ./ or /
  * - Resolves . and .. segments safely without allowing escaping above root
  */
 export function normalizeArtifactUri(rawPath: string, workspaceRoot?: string): string {
-  let cleaned = rawPath.trim();
-  if (cleaned.startsWith('file:///')) {
-    cleaned = cleaned.slice('file:///'.length);
-    if (!/^[A-Za-z]:/.test(cleaned)) {
-      cleaned = '/' + cleaned;
-    }
-  } else if (cleaned.startsWith('file://')) {
-    cleaned = cleaned.slice('file://'.length);
-  }
-
-  cleaned = cleaned.replace(/\\/g, '/');
+  let cleaned = stripFileScheme(rawPath).replace(/\\/g, '/');
 
   if (workspaceRoot) {
-    let root = workspaceRoot.trim().replace(/\\/g, '/');
-    if (root.startsWith('file:///')) {
-      root = root.slice('file:///'.length);
-      if (!/^[A-Za-z]:/.test(root)) {
-        root = '/' + root;
-      }
-    }
-    root = root.replace(/\/+$/, '');
+    let root = stripFileScheme(workspaceRoot).replace(/\\/g, '/').replace(/\/+$/, '');
     if (root.length > 0 && cleaned.startsWith(root + '/')) {
       cleaned = cleaned.slice(root.length + 1);
     } else if (cleaned === root) {
@@ -111,7 +107,6 @@ export function normalizeArtifactUri(rawPath: string, workspaceRoot?: string): s
 }
 
 function encodeUriSegment(segment: string): string {
-  // Decode first if already percent-encoded to avoid double-encoding, then encode cleanly
   let raw = segment;
   try {
     raw = decodeURIComponent(segment);
