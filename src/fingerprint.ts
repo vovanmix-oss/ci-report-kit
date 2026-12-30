@@ -23,7 +23,7 @@ export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) {
-    return fnv1a64Hex(input) + fnv1a64Hex(`salt:${input}`);
+    throw new Error('Web Crypto API (globalThis.crypto.subtle) is required for sha256Hex');
   }
   const digest = await subtle.digest('SHA-256', bytes);
   const view = new Uint8Array(digest);

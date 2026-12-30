@@ -57,12 +57,14 @@ export interface SarifArtifactContent {
 }
 
 export interface SarifRegion {
-  startLine: number;
+  startLine?: number;
   startColumn?: number;
   endLine?: number;
   endColumn?: number;
   charOffset?: number;
   charLength?: number;
+  byteOffset?: number;
+  byteLength?: number;
   snippet?: SarifArtifactContent;
 }
 

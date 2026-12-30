@@ -173,6 +173,14 @@ export function parseXmlDocument(xml: string): XmlNode {
       let cursor = lt + 2;
       let inQuote: string | null = null;
       while (cursor < len && depth > 0) {
+        if (!inQuote && src.startsWith('<!--', cursor)) {
+          const endDeclComment = src.indexOf('-->', cursor + 4);
+          if (endDeclComment === -1) {
+            throw new Error('Unterminated XML comment inside declaration');
+          }
+          cursor = endDeclComment + 3;
+          continue;
+        }
         const ch = src[cursor]!;
         if (inQuote) {
           if (ch === inQuote) inQuote = null;

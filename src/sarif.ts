@@ -405,36 +405,52 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
                 return;
               }
               const art = phys['artifactLocation'];
-              if (!isPlainObject(art) || typeof art['uri'] !== 'string' || art['uri'].trim().length === 0) {
+              if (!isPlainObject(art)) {
                 errors.push({
-                  instancePath: `${locPath}/physicalLocation/artifactLocation/uri`,
-                  message: 'artifactLocation.uri must be a non-empty string',
+                  instancePath: `${locPath}/physicalLocation/artifactLocation`,
+                  message: 'artifactLocation must be an object',
                 });
-              } else if (art['index'] !== undefined) {
-                const ai = art['index'];
-                if (
-                  typeof ai !== 'number' ||
-                  !Number.isInteger(ai) ||
-                  ai < 0 ||
-                  artifactsList === undefined ||
-                  ai >= artifactsList.length
-                ) {
+              } else {
+                const hasUri = art['uri'] !== undefined;
+                const hasValidUri = typeof art['uri'] === 'string' && art['uri'].trim().length > 0;
+                const hasIndex = art['index'] !== undefined;
+                if (hasUri && !hasValidUri) {
                   errors.push({
-                    instancePath: `${locPath}/physicalLocation/artifactLocation/index`,
-                    message: `artifactLocation.index ${String(ai)} is out of bounds`,
+                    instancePath: `${locPath}/physicalLocation/artifactLocation/uri`,
+                    message: 'artifactLocation.uri must be a non-empty string',
                   });
-                } else {
-                  const targetArt = artifactsList[ai];
+                } else if (!hasUri && !hasIndex) {
+                  errors.push({
+                    instancePath: `${locPath}/physicalLocation/artifactLocation`,
+                    message: 'artifactLocation must specify either a non-empty uri or an integer index',
+                  });
+                }
+                if (hasIndex) {
+                  const ai = art['index'];
                   if (
-                    isPlainObject(targetArt) &&
-                    isPlainObject(targetArt['location']) &&
-                    typeof targetArt['location']['uri'] === 'string' &&
-                    targetArt['location']['uri'] !== art['uri']
+                    typeof ai !== 'number' ||
+                    !Number.isInteger(ai) ||
+                    ai < 0 ||
+                    artifactsList === undefined ||
+                    ai >= artifactsList.length
                   ) {
                     errors.push({
                       instancePath: `${locPath}/physicalLocation/artifactLocation/index`,
-                      message: `artifactLocation.index ${ai} points to "${targetArt['location']['uri']}" instead of "${art['uri']}"`,
+                      message: `artifactLocation.index ${String(ai)} is out of bounds`,
                     });
+                  } else if (hasValidUri) {
+                    const targetArt = artifactsList[ai];
+                    if (
+                      isPlainObject(targetArt) &&
+                      isPlainObject(targetArt['location']) &&
+                      typeof targetArt['location']['uri'] === 'string' &&
+                      targetArt['location']['uri'] !== art['uri']
+                    ) {
+                      errors.push({
+                        instancePath: `${locPath}/physicalLocation/artifactLocation/index`,
+                        message: `artifactLocation.index ${ai} points to "${targetArt['location']['uri']}" instead of "${art['uri']}"`,
+                      });
+                    }
                   }
                 }
               }
@@ -458,7 +474,43 @@ function validateRegion(reg: unknown, regPath: string, errors: ValidationIssue[]
     errors.push({ instancePath: regPath, message: 'region must be an object' });
     return;
   }
+  const charOffset = reg['charOffset'];
+  const byteOffset = reg['byteOffset'];
+  const charLength = reg['charLength'];
+  const byteLength = reg['byteLength'];
+
+  if (charOffset !== undefined && (typeof charOffset !== 'number' || !Number.isInteger(charOffset) || charOffset < 0)) {
+    errors.push({ instancePath: `${regPath}/charOffset`, message: 'charOffset must be an integer >= 0' });
+  }
+  if (charLength !== undefined && (typeof charLength !== 'number' || !Number.isInteger(charLength) || charLength < 0)) {
+    errors.push({ instancePath: `${regPath}/charLength`, message: 'charLength must be an integer >= 0' });
+  }
+  if (byteOffset !== undefined && (typeof byteOffset !== 'number' || !Number.isInteger(byteOffset) || byteOffset < 0)) {
+    errors.push({ instancePath: `${regPath}/byteOffset`, message: 'byteOffset must be an integer >= 0' });
+  }
+  if (byteLength !== undefined && (typeof byteLength !== 'number' || !Number.isInteger(byteLength) || byteLength < 0)) {
+    errors.push({ instancePath: `${regPath}/byteLength`, message: 'byteLength must be an integer >= 0' });
+  }
+
   const startLine = reg['startLine'];
+  const hasOffsetAnchor = charOffset !== undefined || byteOffset !== undefined;
+  if (startLine === undefined) {
+    if (!hasOffsetAnchor) {
+      errors.push({
+        instancePath: `${regPath}/startLine`,
+        message: 'startLine must be an integer >= 1 (unless charOffset or byteOffset is provided)',
+      });
+      return;
+    }
+    if (reg['startColumn'] !== undefined || reg['endLine'] !== undefined || reg['endColumn'] !== undefined) {
+      errors.push({
+        instancePath: `${regPath}/startLine`,
+        message: 'startLine is required when startColumn, endLine, or endColumn is present',
+      });
+    }
+    return;
+  }
+
   if (typeof startLine !== 'number' || !Number.isInteger(startLine) || startLine < 1) {
     errors.push({ instancePath: `${regPath}/startLine`, message: 'startLine must be an integer >= 1' });
     return;
@@ -518,6 +570,7 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
     string,
     {
       driver: SarifRun['tool']['driver'];
+      extensionsMap: Map<string, NonNullable<SarifRun['tool']['extensions']>[number]>;
       rulesMap: Map<string, { index: number; descriptor: SarifReportingDescriptor }>;
       artifactsMap: Map<string, { index: number; artifact: SarifArtifact }>;
       seenResults: Set<string>;
@@ -525,6 +578,7 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       invocations: SarifInvocation[];
       originalUriBaseIds: Record<string, NonNullable<SarifRun['originalUriBaseIds']>[string]>;
       automationDetails?: SarifRun['automationDetails'];
+      columnKind?: SarifRun['columnKind'];
     }
   >();
 
@@ -536,18 +590,29 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
         const { rules: _ignoredRules, ...driverMeta } = run.tool.driver;
         state = {
           driver: structuredClone(driverMeta),
+          extensionsMap: new Map(),
           rulesMap: new Map(),
           artifactsMap: new Map(),
           seenResults: new Set(),
           results: [],
           invocations: [],
           originalUriBaseIds: {},
+          ...(run.columnKind ? { columnKind: run.columnKind } : {}),
         };
         mergedRuns.set(driverKey, state);
       }
 
       if (run.automationDetails && !state.automationDetails) {
         state.automationDetails = structuredClone(run.automationDetails);
+      }
+      if (run.columnKind && !state.columnKind) {
+        state.columnKind = run.columnKind;
+      }
+      for (const ext of run.tool.extensions ?? []) {
+        const extKey = `${ext.name}::${ext.version ?? ''}`;
+        if (!state.extensionsMap.has(extKey)) {
+          state.extensionsMap.set(extKey, structuredClone(ext));
+        }
       }
       if (run.originalUriBaseIds) {
         for (const [k, v] of Object.entries(run.originalUriBaseIds)) {
@@ -600,6 +665,10 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
 
         for (const loc of res.locations ?? []) {
           const artLoc = loc.physicalLocation?.artifactLocation;
+          if (artLoc && !artLoc.uri && artLoc.index !== undefined) {
+            const indexedUri = run.artifacts?.[artLoc.index]?.location.uri;
+            if (indexedUri) artLoc.uri = indexedUri;
+          }
           if (artLoc?.uri) {
             let artEntry = state.artifactsMap.get(artLoc.uri);
             if (!artEntry) {
@@ -639,15 +708,17 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       .sort((a, b) => a.index - b.index)
       .map((a) => a.artifact);
 
+    const extensions = Array.from(state.extensionsMap.values());
     const run: SarifRun = {
       tool: {
         driver: {
           ...state.driver,
           ...(rules.length > 0 ? { rules } : {}),
         },
+        ...(extensions.length > 0 ? { extensions } : {}),
       },
       results: state.results,
-      columnKind: 'utf16CodeUnits',
+      columnKind: state.columnKind ?? 'utf16CodeUnits',
     };
     if (artifacts.length > 0) run.artifacts = artifacts;
     if (Object.keys(state.originalUriBaseIds).length > 0) {

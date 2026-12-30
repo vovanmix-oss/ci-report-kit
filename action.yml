@@ -32,9 +32,13 @@ runs:
         CRK_FAIL_ON: ${{ inputs.fail-on }}
       run: |
         set -euo pipefail
-        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
-          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
-          npm --prefix "${{ github.action_path }}" run build --silent
+        CLI_ENTRY="${{ github.action_path }}/action/cli.mjs"
+        if [ ! -f "$CLI_ENTRY" ]; then
+          if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+            npm --prefix "${{ github.action_path }}" ci --no-audit --no-fund --silent
+            npm --prefix "${{ github.action_path }}" run build --silent
+          fi
+          CLI_ENTRY="${{ github.action_path }}/dist/cli.js"
         fi
         ARGS=("$CRK_CMD")
         set -f
@@ -55,4 +59,4 @@ runs:
         if [ "$CRK_CMD" = "sarif-to-junit" ]; then
           ARGS+=("--fail-on" "$CRK_FAIL_ON")
         fi
-        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"
+        node "$CLI_ENTRY" "${ARGS[@]}"
