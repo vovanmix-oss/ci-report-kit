@@ -1,0 +1,49 @@
+name: 'CI Report Kit (SARIF 2.1.0 & JUnit XML)'
+description: 'Zero-dependency OASIS SARIF 2.1.0 and JUnit XML validator, merger, converter, and GitHub Actions annotator.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'check-circle'
+  color: 'blue'
+inputs:
+  command:
+    description: 'Command to execute: validate, merge-sarif, merge-junit, sarif-to-junit, junit-to-sarif, or annotate'
+    required: true
+    default: 'validate'
+  inputs:
+    description: 'Space-separated input report file paths'
+    required: true
+  output:
+    description: 'Optional output file path (-o)'
+    required: false
+    default: ''
+  fail-on:
+    description: 'Severity threshold for sarif-to-junit (error, warning, note)'
+    required: false
+    default: 'warning'
+runs:
+  using: 'composite'
+  steps:
+    - name: Run ci-report-kit
+      shell: bash
+      env:
+        CRK_CMD: ${{ inputs.command }}
+        CRK_INPUTS: ${{ inputs.inputs }}
+        CRK_OUTPUT: ${{ inputs.output }}
+        CRK_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
+          npm --prefix "${{ github.action_path }}" run build --silent
+        fi
+        ARGS=("$CRK_CMD")
+        # shellcheck disable=SC2206
+        INPUT_ARR=($CRK_INPUTS)
+        ARGS+=("${INPUT_ARR[@]}")
+        if [ -n "$CRK_OUTPUT" ]; then
+          ARGS+=("-o" "$CRK_OUTPUT")
+        fi
+        if [ "$CRK_CMD" = "sarif-to-junit" ]; then
+          ARGS+=("--fail-on" "$CRK_FAIL_ON")
+        fi
+        node "${{ github.action_path }}/dist/cli.js" "${ARGS[@]}"

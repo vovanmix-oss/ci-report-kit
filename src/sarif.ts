@@ -1,0 +1,675 @@
+import { computeLineFingerprint, normalizeArtifactUri } from './fingerprint.js';
+import type {
+  SarifArtifact,
+  SarifFix,
+  SarifInvocation,
+  SarifKind,
+  SarifLevel,
+  SarifLog,
+  SarifReportingDescriptor,
+  SarifResult,
+  SarifRun,
+  SarifSuppression,
+  SarifValidationResult,
+  ValidationIssue,
+} from './types.js';
+
+export const SARIF_SCHEMA_URL =
+  'https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json';
+
+const VALID_LEVELS = new Set<string>(['error', 'warning', 'note', 'none']);
+const VALID_KINDS = new Set<string>(['notApplicable', 'pass', 'fail', 'review', 'open', 'informational']);
+
+export interface SarifBuilderOptions {
+  toolName: string;
+  toolVersion?: string;
+  informationUri?: string;
+  organization?: string;
+  automationId?: string;
+  workspaceRoot?: string;
+}
+
+export interface AddFindingInput {
+  ruleId: string;
+  message: string;
+  markdownMessage?: string;
+  level?: SarifLevel;
+  kind?: SarifKind;
+  file?: string;
+  startLine?: number;
+  startColumn?: number;
+  endLine?: number;
+  endColumn?: number;
+  snippet?: string;
+  lineContentForFingerprint?: string;
+  partialFingerprints?: Record<string, string>;
+  fixes?: SarifFix[];
+  suppressions?: SarifSuppression[];
+  properties?: Record<string, unknown>;
+}
+
+/**
+ * Fluent builder for OASIS SARIF 2.1.0 logs with automatic rule indexing,
+ * workspace URI normalization, and GitHub Code Scanning partial fingerprints.
+ */
+export class SarifBuilder {
+  private readonly opts: SarifBuilderOptions;
+  private readonly rulesMap = new Map<string, { index: number; descriptor: SarifReportingDescriptor }>();
+  private readonly artifactsMap = new Map<string, { index: number; artifact: SarifArtifact }>();
+  private readonly results: SarifResult[] = [];
+  private readonly invocations: SarifInvocation[] = [];
+
+  constructor(options: SarifBuilderOptions) {
+    if (!options.toolName || options.toolName.trim().length === 0) {
+      throw new Error('SarifBuilder requires a non-empty toolName');
+    }
+    this.opts = options;
+  }
+
+  addRule(descriptor: SarifReportingDescriptor): this {
+    const existing = this.rulesMap.get(descriptor.id);
+    if (existing) {
+      existing.descriptor = { ...existing.descriptor, ...descriptor };
+      return this;
+    }
+    this.rulesMap.set(descriptor.id, {
+      index: this.rulesMap.size,
+      descriptor: { ...descriptor },
+    });
+    return this;
+  }
+
+  addArtifact(uri: string, metadata?: Omit<SarifArtifact, 'location'>): number {
+    const normalized = normalizeArtifactUri(uri, this.opts.workspaceRoot);
+    const existing = this.artifactsMap.get(normalized);
+    if (existing) {
+      if (metadata) {
+        existing.artifact = { ...existing.artifact, ...metadata, location: existing.artifact.location };
+      }
+      return existing.index;
+    }
+    const index = this.artifactsMap.size;
+    this.artifactsMap.set(normalized, {
+      index,
+      artifact: {
+        location: { uri: normalized, index },
+        ...metadata,
+      },
+    });
+    return index;
+  }
+
+  addInvocation(invocation: SarifInvocation): this {
+    this.invocations.push(invocation);
+    return this;
+  }
+
+  addFinding(input: AddFindingInput): this {
+    let ruleEntry = this.rulesMap.get(input.ruleId);
+    if (!ruleEntry) {
+      this.addRule({ id: input.ruleId });
+      ruleEntry = this.rulesMap.get(input.ruleId)!;
+    }
+
+    const result: SarifResult = {
+      ruleId: input.ruleId,
+      ruleIndex: ruleEntry.index,
+      level: input.level ?? ruleEntry.descriptor.defaultConfiguration?.level ?? 'warning',
+      message: {
+        text: input.message,
+        ...(input.markdownMessage ? { markdown: input.markdownMessage } : {}),
+      },
+    };
+
+    if (input.kind) {
+      result.kind = input.kind;
+    }
+
+    if (input.file) {
+      const normalizedUri = normalizeArtifactUri(input.file, this.opts.workspaceRoot);
+      const artifactIndex = this.addArtifact(normalizedUri);
+      const startLine = input.startLine !== undefined ? Math.max(1, Math.trunc(input.startLine)) : undefined;
+      const startColumn = input.startColumn !== undefined ? Math.max(1, Math.trunc(input.startColumn)) : undefined;
+      const endLine =
+        input.endLine !== undefined && startLine !== undefined
+          ? Math.max(startLine, Math.trunc(input.endLine))
+          : undefined;
+      const endColumn =
+        input.endColumn !== undefined
+          ? Math.max(
+              endLine !== undefined && startLine !== undefined && endLine === startLine && startColumn !== undefined
+                ? startColumn
+                : 1,
+              Math.trunc(input.endColumn),
+            )
+          : undefined;
+
+      result.locations = [
+        {
+          physicalLocation: {
+            artifactLocation: {
+              uri: normalizedUri,
+              uriBaseId: '%SRCROOT%',
+              index: artifactIndex,
+            },
+            ...(startLine !== undefined
+              ? {
+                  region: {
+                    startLine,
+                    ...(startColumn !== undefined ? { startColumn } : {}),
+                    ...(endLine !== undefined ? { endLine } : {}),
+                    ...(endColumn !== undefined ? { endColumn } : {}),
+                    ...(input.snippet !== undefined ? { snippet: { text: input.snippet } } : {}),
+                  },
+                }
+              : {}),
+          },
+        },
+      ];
+    }
+
+    const lineSource = input.lineContentForFingerprint ?? input.snippet;
+    const partialFingerprints: Record<string, string> = {
+      ...(input.partialFingerprints ?? {}),
+    };
+    if (!partialFingerprints['primaryLocationLineHash'] && lineSource !== undefined) {
+      partialFingerprints['primaryLocationLineHash'] = computeLineFingerprint({
+        lineContent: lineSource,
+        ruleId: input.ruleId,
+      });
+    }
+    if (Object.keys(partialFingerprints).length > 0) {
+      result.partialFingerprints = partialFingerprints;
+    }
+
+    if (input.fixes && input.fixes.length > 0) {
+      result.fixes = input.fixes;
+    }
+    if (input.suppressions && input.suppressions.length > 0) {
+      result.suppressions = input.suppressions;
+    }
+    if (input.properties && Object.keys(input.properties).length > 0) {
+      result.properties = input.properties;
+    }
+
+    this.results.push(result);
+    return this;
+  }
+
+  buildRun(): SarifRun {
+    const rules = Array.from(this.rulesMap.values())
+      .sort((a, b) => a.index - b.index)
+      .map((r) => r.descriptor);
+    const artifacts = Array.from(this.artifactsMap.values())
+      .sort((a, b) => a.index - b.index)
+      .map((a) => a.artifact);
+
+    const run: SarifRun = {
+      tool: {
+        driver: {
+          name: this.opts.toolName,
+          ...(this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {}),
+          ...(this.opts.informationUri ? { informationUri: this.opts.informationUri } : {}),
+          ...(this.opts.organization ? { organization: this.opts.organization } : {}),
+          ...(rules.length > 0 ? { rules } : {}),
+        },
+      },
+      results: this.results.map((r) => structuredClone(r)),
+      columnKind: 'utf16CodeUnits',
+    };
+
+    if (artifacts.length > 0) {
+      run.artifacts = artifacts;
+    }
+    if (this.invocations.length > 0) {
+      run.invocations = this.invocations.map((inv) => structuredClone(inv));
+    }
+    if (this.opts.automationId) {
+      run.automationDetails = { id: this.opts.automationId };
+    }
+    return run;
+  }
+
+  build(): SarifLog {
+    return {
+      $schema: SARIF_SCHEMA_URL,
+      version: '2.1.0',
+      runs: [this.buildRun()],
+    };
+  }
+}
+
+/**
+ * Validates an unknown object against OASIS SARIF 2.1.0 structural and semantic invariants.
+ */
+export function validateSarifLog(input: unknown): SarifValidationResult {
+  const errors: ValidationIssue[] = [];
+  if (!isPlainObject(input)) {
+    return { valid: false, errors: [{ instancePath: '', message: 'SARIF log must be a JSON object' }] };
+  }
+
+  if (input['version'] !== '2.1.0') {
+    errors.push({
+      instancePath: '/version',
+      message: `Expected SARIF version "2.1.0", received ${JSON.stringify(input['version'])}`,
+    });
+  }
+
+  if (input['$schema'] !== undefined && typeof input['$schema'] !== 'string') {
+    errors.push({ instancePath: '/$schema', message: '$schema must be a string URI when present' });
+  }
+
+  const runs = input['runs'];
+  if (!Array.isArray(runs)) {
+    errors.push({ instancePath: '/runs', message: 'runs must be an array' });
+    return { valid: false, errors };
+  }
+
+  runs.forEach((run, runIdx) => {
+    const runPath = `/runs/${runIdx}`;
+    if (!isPlainObject(run)) {
+      errors.push({ instancePath: runPath, message: 'Run entry must be an object' });
+      return;
+    }
+
+    const tool = run['tool'];
+    let rulesCount = 0;
+    const ruleIds = new Map<string, number>();
+
+    if (!isPlainObject(tool) || !isPlainObject(tool['driver'])) {
+      errors.push({ instancePath: `${runPath}/tool/driver`, message: 'tool.driver object is required' });
+    } else {
+      const driver = tool['driver'];
+      if (typeof driver['name'] !== 'string' || driver['name'].trim().length === 0) {
+        errors.push({
+          instancePath: `${runPath}/tool/driver/name`,
+          message: 'tool.driver.name must be a non-empty string',
+        });
+      }
+      if (driver['rules'] !== undefined) {
+        if (!Array.isArray(driver['rules'])) {
+          errors.push({
+            instancePath: `${runPath}/tool/driver/rules`,
+            message: 'tool.driver.rules must be an array',
+          });
+        } else {
+          rulesCount = driver['rules'].length;
+          driver['rules'].forEach((rule, rIdx) => {
+            const rulePath = `${runPath}/tool/driver/rules/${rIdx}`;
+            if (!isPlainObject(rule) || typeof rule['id'] !== 'string' || rule['id'].trim().length === 0) {
+              errors.push({ instancePath: `${rulePath}/id`, message: 'Rule descriptor requires a non-empty string id' });
+              return;
+            }
+            if (ruleIds.has(rule['id'])) {
+              errors.push({
+                instancePath: `${rulePath}/id`,
+                message: `Duplicate rule id "${rule['id']}" in tool.driver.rules`,
+              });
+            } else {
+              ruleIds.set(rule['id'], rIdx);
+            }
+          });
+        }
+      }
+    }
+
+    const artifacts = run['artifacts'];
+    let artifactsCount: number | undefined;
+    if (artifacts !== undefined) {
+      if (!Array.isArray(artifacts)) {
+        errors.push({ instancePath: `${runPath}/artifacts`, message: 'artifacts must be an array when present' });
+      } else {
+        artifactsCount = artifacts.length;
+      }
+    }
+
+    const results = run['results'];
+    if (!Array.isArray(results)) {
+      errors.push({ instancePath: `${runPath}/results`, message: 'results must be an array' });
+      return;
+    }
+
+    results.forEach((res, resIdx) => {
+      const resPath = `${runPath}/results/${resIdx}`;
+      if (!isPlainObject(res)) {
+        errors.push({ instancePath: resPath, message: 'Result must be an object' });
+        return;
+      }
+
+      if (typeof res['ruleId'] !== 'string' || res['ruleId'].trim().length === 0) {
+        errors.push({ instancePath: `${resPath}/ruleId`, message: 'ruleId must be a non-empty string' });
+      }
+
+      if (res['ruleIndex'] !== undefined) {
+        const ri = res['ruleIndex'];
+        if (typeof ri !== 'number' || !Number.isInteger(ri) || ri < 0 || (rulesCount > 0 && ri >= rulesCount)) {
+          errors.push({
+            instancePath: `${resPath}/ruleIndex`,
+            message: `ruleIndex ${String(ri)} is out of bounds for rules array of length ${rulesCount}`,
+          });
+        } else if (typeof res['ruleId'] === 'string' && ruleIds.has(res['ruleId'])) {
+          const expectedIdx = ruleIds.get(res['ruleId']);
+          if (expectedIdx !== ri) {
+            errors.push({
+              instancePath: `${resPath}/ruleIndex`,
+              message: `ruleIndex ${ri} does not match rule "${res['ruleId']}" at index ${expectedIdx}`,
+            });
+          }
+        }
+      }
+
+      if (res['level'] !== undefined && (typeof res['level'] !== 'string' || !VALID_LEVELS.has(res['level']))) {
+        errors.push({
+          instancePath: `${resPath}/level`,
+          message: `Invalid SARIF level ${JSON.stringify(res['level'])}`,
+        });
+      }
+
+      if (res['kind'] !== undefined && (typeof res['kind'] !== 'string' || !VALID_KINDS.has(res['kind']))) {
+        errors.push({
+          instancePath: `${resPath}/kind`,
+          message: `Invalid SARIF kind ${JSON.stringify(res['kind'])}`,
+        });
+      }
+
+      if (!isPlainObject(res['message']) || typeof res['message']['text'] !== 'string') {
+        errors.push({ instancePath: `${resPath}/message/text`, message: 'message.text must be a string' });
+      }
+
+      if (res['locations'] !== undefined) {
+        if (!Array.isArray(res['locations'])) {
+          errors.push({ instancePath: `${resPath}/locations`, message: 'locations must be an array' });
+        } else {
+          res['locations'].forEach((loc, locIdx) => {
+            const locPath = `${resPath}/locations/${locIdx}`;
+            if (!isPlainObject(loc)) {
+              errors.push({ instancePath: locPath, message: 'Location must be an object' });
+              return;
+            }
+            const phys = loc['physicalLocation'];
+            if (phys !== undefined) {
+              if (!isPlainObject(phys)) {
+                errors.push({ instancePath: `${locPath}/physicalLocation`, message: 'physicalLocation must be an object' });
+                return;
+              }
+              const art = phys['artifactLocation'];
+              if (!isPlainObject(art) || typeof art['uri'] !== 'string' || art['uri'].trim().length === 0) {
+                errors.push({
+                  instancePath: `${locPath}/physicalLocation/artifactLocation/uri`,
+                  message: 'artifactLocation.uri must be a non-empty string',
+                });
+              } else if (art['index'] !== undefined) {
+                const ai = art['index'];
+                if (
+                  typeof ai !== 'number' ||
+                  !Number.isInteger(ai) ||
+                  ai < 0 ||
+                  (artifactsCount !== undefined && ai >= artifactsCount)
+                ) {
+                  errors.push({
+                    instancePath: `${locPath}/physicalLocation/artifactLocation/index`,
+                    message: `artifactLocation.index ${String(ai)} is out of bounds`,
+                  });
+                }
+              }
+
+              const reg = phys['region'];
+              if (reg !== undefined) {
+                validateRegion(reg, `${locPath}/physicalLocation/region`, errors);
+              }
+            }
+          });
+        }
+      }
+    });
+  });
+
+  return { valid: errors.length === 0, errors };
+}
+
+function validateRegion(reg: unknown, regPath: string, errors: ValidationIssue[]): void {
+  if (!isPlainObject(reg)) {
+    errors.push({ instancePath: regPath, message: 'region must be an object' });
+    return;
+  }
+  const startLine = reg['startLine'];
+  if (typeof startLine !== 'number' || !Number.isInteger(startLine) || startLine < 1) {
+    errors.push({ instancePath: `${regPath}/startLine`, message: 'startLine must be an integer >= 1' });
+    return;
+  }
+  const startColumn = reg['startColumn'];
+  if (startColumn !== undefined && (typeof startColumn !== 'number' || !Number.isInteger(startColumn) || startColumn < 1)) {
+    errors.push({ instancePath: `${regPath}/startColumn`, message: 'startColumn must be an integer >= 1' });
+  }
+  const endLine = reg['endLine'];
+  if (endLine !== undefined) {
+    if (typeof endLine !== 'number' || !Number.isInteger(endLine) || endLine < startLine) {
+      errors.push({
+        instancePath: `${regPath}/endLine`,
+        message: `endLine (${String(endLine)}) must be an integer >= startLine (${startLine})`,
+      });
+    }
+  }
+  const endColumn = reg['endColumn'];
+  if (endColumn !== undefined) {
+    if (typeof endColumn !== 'number' || !Number.isInteger(endColumn) || endColumn < 1) {
+      errors.push({ instancePath: `${regPath}/endColumn`, message: 'endColumn must be an integer >= 1' });
+    } else if (
+      (endLine === undefined || endLine === startLine) &&
+      typeof startColumn === 'number' &&
+      endColumn < startColumn
+    ) {
+      errors.push({
+        instancePath: `${regPath}/endColumn`,
+        message: `endColumn (${endColumn}) must be >= startColumn (${startColumn}) on the same line`,
+      });
+    }
+  }
+}
+
+export interface MergeSarifOptions {
+  combineRunsByTool?: boolean;
+  deduplicateResults?: boolean;
+}
+
+/**
+ * Merges multiple SARIF 2.1.0 logs into a single valid log, combining runs from the same
+ * tool driver and deduplicating identical results produced across matrix CI jobs.
+ */
+export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOptions): SarifLog {
+  const combineByTool = options?.combineRunsByTool ?? true;
+  const deduplicate = options?.deduplicateResults ?? true;
+
+  if (!combineByTool) {
+    return {
+      $schema: SARIF_SCHEMA_URL,
+      version: '2.1.0',
+      runs: logs.flatMap((l) => l.runs.map((r) => structuredClone(r))),
+    };
+  }
+
+  const mergedRuns = new Map<
+    string,
+    {
+      driver: SarifRun['tool']['driver'];
+      rulesMap: Map<string, { index: number; descriptor: SarifReportingDescriptor }>;
+      artifactsMap: Map<string, { index: number; artifact: SarifArtifact }>;
+      seenResults: Set<string>;
+      results: SarifResult[];
+      invocations: SarifInvocation[];
+    }
+  >();
+
+  for (const log of logs) {
+    for (const run of log.runs) {
+      const driverKey = `${run.tool.driver.name}::${run.tool.driver.version ?? ''}`;
+      let state = mergedRuns.get(driverKey);
+      if (!state) {
+        const { rules: _ignoredRules, ...driverMeta } = run.tool.driver;
+        state = {
+          driver: structuredClone(driverMeta),
+          rulesMap: new Map(),
+          artifactsMap: new Map(),
+          seenResults: new Set(),
+          results: [],
+          invocations: [],
+        };
+        mergedRuns.set(driverKey, state);
+      }
+
+      for (const rule of run.tool.driver.rules ?? []) {
+        if (!state.rulesMap.has(rule.id)) {
+          state.rulesMap.set(rule.id, {
+            index: state.rulesMap.size,
+            descriptor: structuredClone(rule),
+          });
+        }
+      }
+
+      for (const art of run.artifacts ?? []) {
+        const uri = art.location.uri;
+        if (!state.artifactsMap.has(uri)) {
+          const idx = state.artifactsMap.size;
+          const cloned = structuredClone(art);
+          cloned.location.index = idx;
+          state.artifactsMap.set(uri, { index: idx, artifact: cloned });
+        }
+      }
+
+      for (const inv of run.invocations ?? []) {
+        state.invocations.push(structuredClone(inv));
+      }
+
+      for (const rawResult of run.results) {
+        const res = structuredClone(rawResult);
+        let ruleEntry = state.rulesMap.get(res.ruleId);
+        if (!ruleEntry) {
+          ruleEntry = { index: state.rulesMap.size, descriptor: { id: res.ruleId } };
+          state.rulesMap.set(res.ruleId, ruleEntry);
+        }
+        res.ruleIndex = ruleEntry.index;
+
+        for (const loc of res.locations ?? []) {
+          const artLoc = loc.physicalLocation?.artifactLocation;
+          if (artLoc?.uri) {
+            let artEntry = state.artifactsMap.get(artLoc.uri);
+            if (!artEntry) {
+              const idx = state.artifactsMap.size;
+              artEntry = {
+                index: idx,
+                artifact: { location: { uri: artLoc.uri, index: idx } },
+              };
+              state.artifactsMap.set(artLoc.uri, artEntry);
+            }
+            artLoc.index = artEntry.index;
+          }
+        }
+
+        const dedupKey = computeResultDedupKey(res);
+        if (deduplicate && state.seenResults.has(dedupKey)) {
+          continue;
+        }
+        state.seenResults.add(dedupKey);
+        state.results.push(res);
+      }
+    }
+  }
+
+  const runs: SarifRun[] = [];
+  for (const state of mergedRuns.values()) {
+    const rules = Array.from(state.rulesMap.values())
+      .sort((a, b) => a.index - b.index)
+      .map((r) => r.descriptor);
+    const artifacts = Array.from(state.artifactsMap.values())
+      .sort((a, b) => a.index - b.index)
+      .map((a) => a.artifact);
+
+    const run: SarifRun = {
+      tool: {
+        driver: {
+          ...state.driver,
+          ...(rules.length > 0 ? { rules } : {}),
+        },
+      },
+      results: state.results,
+      columnKind: 'utf16CodeUnits',
+    };
+    if (artifacts.length > 0) run.artifacts = artifacts;
+    if (state.invocations.length > 0) run.invocations = state.invocations;
+    runs.push(run);
+  }
+
+  return {
+    $schema: SARIF_SCHEMA_URL,
+    version: '2.1.0',
+    runs,
+  };
+}
+
+function computeResultDedupKey(res: SarifResult): string {
+  const loc = res.locations?.[0]?.physicalLocation;
+  const uri = loc?.artifactLocation.uri ?? '';
+  const line = loc?.region?.startLine ?? 0;
+  const col = loc?.region?.startColumn ?? 0;
+  const hash = res.partialFingerprints?.['primaryLocationLineHash'] ?? '';
+  return `${res.ruleId}|${res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${res.message.text}`;
+}
+
+/**
+ * Formats SARIF results as properly escaped GitHub Actions workflow commands
+ * (`::error ...::`, `::warning ...::`, `::notice ...::`).
+ */
+export function sarifToGitHubAnnotations(log: SarifLog): string[] {
+  const lines: string[] = [];
+  for (const run of log.runs) {
+    const toolName = run.tool.driver.name;
+    for (const res of run.results) {
+      if (res.suppressions && res.suppressions.length > 0) continue;
+      if (res.level === 'none' || res.kind === 'pass' || res.kind === 'notApplicable') continue;
+
+      const severity =
+        res.level === 'error' ? 'error' : res.level === 'note' ? 'notice' : 'warning';
+      const loc = res.locations?.[0]?.physicalLocation;
+      const params: string[] = [];
+
+      if (loc?.artifactLocation.uri) {
+        let decodedUri = loc.artifactLocation.uri;
+        try {
+          decodedUri = decodeURIComponent(decodedUri);
+        } catch {
+          // keep raw URI if malformed percent-encoding
+        }
+        params.push(`file=${escapeActionProperty(decodedUri)}`);
+      }
+      if (loc?.region?.startLine !== undefined) {
+        params.push(`line=${loc.region.startLine}`);
+      }
+      if (loc?.region?.endLine !== undefined) {
+        params.push(`endLine=${loc.region.endLine}`);
+      }
+      if (loc?.region?.startColumn !== undefined) {
+        params.push(`col=${loc.region.startColumn}`);
+      }
+      if (loc?.region?.endColumn !== undefined) {
+        params.push(`endColumn=${loc.region.endColumn}`);
+      }
+      params.push(`title=${escapeActionProperty(`${toolName} (${res.ruleId})`)}`);
+
+      const paramBlock = params.length > 0 ? ` ${params.join(',')}` : '';
+      lines.push(`::${severity}${paramBlock}::${escapeActionData(res.message.text)}`);
+    }
+  }
+  return lines;
+}
+
+function escapeActionData(value: string): string {
+  return value.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
+}
+
+function escapeActionProperty(value: string): string {
+  return escapeActionData(value).replace(/:/g, '%3A').replace(/,/g, '%2C');
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
