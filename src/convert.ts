@@ -35,7 +35,11 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
     const triggeredRules = new Set<string>();
 
     for (const res of run.results) {
-      triggeredRules.add(res.ruleId);
+      const effectiveRuleId =
+        res.ruleId ??
+        (res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex]?.id : undefined) ??
+        'unknown-rule';
+      triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
       const uri = loc?.artifactLocation.uri;
       const line = loc?.region?.startLine;
@@ -46,8 +50,8 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
 
       if (isSuppressed) {
         cases.push({
-          name: `[${res.ruleId}] ${locLabel}`,
-          classname: `${toolName}.${res.ruleId}`,
+          name: `[${effectiveRuleId}] ${locLabel}`,
+          classname: `${toolName}.${effectiveRuleId}`,
           ...(uri ? { file: uri } : {}),
           ...(line !== undefined ? { line } : {}),
           skipped: { message: 'Suppressed finding' },
@@ -58,7 +62,7 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
       const shouldFail = LEVEL_RANK[level] >= thresholdRank && res.kind !== 'pass' && res.kind !== 'notApplicable';
       if (shouldFail) {
         const detailsLines = [
-          `Rule: ${res.ruleId}`,
+          `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
           `Message: ${res.message.text}`,
@@ -67,22 +71,22 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
         }
         cases.push({
-          name: `[${res.ruleId}] ${locLabel}`,
-          classname: `${toolName}.${res.ruleId}`,
+          name: `[${effectiveRuleId}] ${locLabel}`,
+          classname: `${toolName}.${effectiveRuleId}`,
           ...(uri ? { file: uri } : {}),
           ...(line !== undefined ? { line } : {}),
           failures: [
             {
               message: res.message.text,
-              type: `${level}:${res.ruleId}`,
+              type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join('\n'),
             },
           ],
         });
       } else {
         cases.push({
-          name: `[${res.ruleId}] ${locLabel}`,
-          classname: `${toolName}.${res.ruleId}`,
+          name: `[${effectiveRuleId}] ${locLabel}`,
+          classname: `${toolName}.${effectiveRuleId}`,
           ...(uri ? { file: uri } : {}),
           ...(line !== undefined ? { line } : {}),
         });

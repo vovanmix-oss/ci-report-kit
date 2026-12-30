@@ -278,6 +278,32 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
     expect(() => sarifToJUnit(sarif, { failOnLevel: 'critical' as unknown as 'error' })).toThrow(RangeError);
   });
 
+
+  it('merges, converts, and annotates valid ruleIndex-only SARIF results lacking ruleId without corrupting rules', () => {
+    const ruleIndexOnlyLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'idx-only-tool', rules: [{ id: 'IDX001', shortDescription: { text: 'Rule 1' } }] } },
+          results: [{ ruleIndex: 0, level: 'error' as const, message: { text: 'Triggered via ruleIndex only' } }],
+        },
+      ],
+    };
+    expect(validateSarifLog(ruleIndexOnlyLog).valid).toBe(true);
+    const merged = mergeSarifLogs([ruleIndexOnlyLog]);
+    expect(validateSarifLog(merged).valid).toBe(true);
+    expect(merged.runs[0]?.tool.driver.rules).toHaveLength(1);
+    expect(merged.runs[0]?.results[0]?.ruleId).toBe('IDX001');
+    expect(merged.runs[0]?.results[0]?.ruleIndex).toBe(0);
+
+    const junit = sarifToJUnit(ruleIndexOnlyLog, { failOnLevel: 'error' });
+    expect(junit.failures).toBe(1);
+    expect(junit.suites[0]?.testcases[0]?.name).toContain('IDX001');
+
+    const ann = sarifToGitHubAnnotations(ruleIndexOnlyLog);
+    expect(ann[0]).toContain('title=idx-only-tool (IDX001)');
+  });
+
   it('executes CLI both in-process and via a node_modules/.bin-style symlink', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ci-report-kit-'));
     try {
@@ -290,6 +316,10 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
 
       expect(await runCli(['validate', sarifPath])).toBe(0);
       expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', 'bogus'])).toBe(1);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', ''])).toBe(1);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on=bogus'])).toBe(1);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', '-foo'])).toBe(1);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--unknown-flag', '1'])).toBe(1);
       expect(await runCli(['sarif-to-junit', sarifPath, '-o', junitPath])).toBe(0);
       expect(await runCli(['validate', junitPath])).toBe(0);
 

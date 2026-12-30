@@ -123,7 +123,7 @@ export interface SarifInvocation {
 }
 
 export interface SarifResult {
-  ruleId: string;
+  ruleId?: string;
   ruleIndex?: number;
   level?: SarifLevel;
   kind?: SarifKind;

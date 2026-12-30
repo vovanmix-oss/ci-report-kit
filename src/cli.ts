@@ -31,7 +31,8 @@ export async function runCli(argv: string[]): Promise<number> {
   try {
     switch (cmd) {
       case 'validate': {
-        const target = rest[0];
+        const { inputs } = parseIoArgs(rest, new Set());
+        const target = inputs[0];
         if (!target) throw new Error('validate requires a file path');
         const raw = await readFile(target, 'utf8');
         if (raw.trimStart().startsWith('<')) {
@@ -54,7 +55,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case 'merge-sarif': {
-        const { inputs, output } = parseIoArgs(rest);
+        const { inputs, output } = parseIoArgs(rest, new Set(['output']));
         if (inputs.length === 0) throw new Error('merge-sarif requires at least one input file');
         const logs = await Promise.all(inputs.map((f) => readSarifFile(f)));
         const merged = mergeSarifLogs(logs);
@@ -67,7 +68,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case 'merge-junit': {
-        const { inputs, output } = parseIoArgs(rest);
+        const { inputs, output } = parseIoArgs(rest, new Set(['output']));
         if (inputs.length === 0) throw new Error('merge-junit requires at least one input file');
         const reports = await Promise.all(inputs.map((f) => readJUnitFile(f)));
         const merged = mergeJUnitReports(reports);
@@ -80,10 +81,10 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case 'sarif-to-junit': {
-        const { inputs, output, flags } = parseIoArgs(rest);
+        const { inputs, output, flags } = parseIoArgs(rest, new Set(['output', 'fail-on']));
         const input = inputs[0];
         if (!input) throw new Error('sarif-to-junit requires an input SARIF file');
-        const rawFailOn = flags['fail-on'] ?? 'warning';
+        const rawFailOn = Object.hasOwn(flags, 'fail-on') ? flags['fail-on']! : 'warning';
         if (rawFailOn !== 'error' && rawFailOn !== 'warning' && rawFailOn !== 'note') {
           throw new Error(`Invalid --fail-on value "${rawFailOn}"; expected error, warning, or note`);
         }
@@ -98,9 +99,12 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case 'junit-to-sarif': {
-        const { inputs, output, flags } = parseIoArgs(rest);
+        const { inputs, output, flags } = parseIoArgs(rest, new Set(['output', 'tool']));
         const input = inputs[0];
         if (!input) throw new Error('junit-to-sarif requires an input JUnit XML file');
+        if (Object.hasOwn(flags, 'tool') && !flags['tool']!.trim()) {
+          throw new Error('Flag --tool requires a non-empty tool name');
+        }
         const junit = await readJUnitFile(input);
         const sarif = junitToSarif(junit, { toolName: flags['tool'] });
         if (output) {
@@ -112,7 +116,8 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       case 'annotate': {
-        const target = rest[0];
+        const { inputs } = parseIoArgs(rest, new Set());
+        const target = inputs[0];
         if (!target) throw new Error('annotate requires a SARIF file path');
         const sarif = await readSarifFile(target);
         const lines = sarifToGitHubAnnotations(sarif);
@@ -123,7 +128,7 @@ export async function runCli(argv: string[]): Promise<number> {
       }
 
       default:
-        throw new Error(`Unknown command "${cmd}". Run with --help for usage.`);
+        throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -132,22 +137,56 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 }
 
-function parseIoArgs(args: string[]): {
+function normalizeArgv(args: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const arg of args) {
+    if (arg.startsWith('--') && arg.includes('=')) {
+      const eq = arg.indexOf('=');
+      out.push(arg.slice(0, eq), arg.slice(eq + 1));
+    } else if (arg.startsWith('-o=')) {
+      out.push('-o', arg.slice(3));
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+function parseIoArgs(
+  rawArgs: readonly string[],
+  allowedFlags: ReadonlySet<string>,
+): {
   inputs: string[];
   output?: string;
   flags: Record<string, string>;
 } {
+  const args = normalizeArgv(rawArgs);
   const inputs: string[] = [];
-  const flags: Record<string, string> = {};
+  const flags = Object.create(null) as Record<string, string>;
   let output: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if ((arg === '-o' || arg === '--output') && args[i + 1]) {
-      output = args[++i];
-    } else if (arg.startsWith('--') && args[i + 1] && !args[i + 1]!.startsWith('-')) {
-      flags[arg.slice(2)] = args[++i]!;
-    } else if (!arg.startsWith('-')) {
+    if (arg === '-o' || arg === '--output') {
+      if (!allowedFlags.has('output')) {
+        throw new Error(`Unexpected flag "${arg}"`);
+      }
+      if (i + 1 >= args.length || !args[i + 1]!) {
+        throw new Error(`Flag "${arg}" requires a non-empty file path`);
+      }
+      output = args[++i]!;
+    } else if (arg.startsWith('--')) {
+      const name = arg.slice(2);
+      if (!allowedFlags.has(name)) {
+        throw new Error(`Unknown or unsupported flag "${arg}"`);
+      }
+      if (i + 1 >= args.length) {
+        throw new Error(`Flag "${arg}" requires a value`);
+      }
+      flags[name] = args[++i]!;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown flag "${arg}"`);
+    } else {
       inputs.push(arg);
     }
   }

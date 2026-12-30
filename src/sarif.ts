@@ -582,10 +582,19 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
 
       for (const rawResult of run.results) {
         const res = structuredClone(rawResult);
-        let ruleEntry = state.rulesMap.get(res.ruleId);
+        const resolvedRuleId =
+          res.ruleId ??
+          (res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex]?.id : undefined) ??
+          'unknown-rule';
+        res.ruleId = resolvedRuleId;
+        let ruleEntry = state.rulesMap.get(resolvedRuleId);
         if (!ruleEntry) {
-          ruleEntry = { index: state.rulesMap.size, descriptor: { id: res.ruleId } };
-          state.rulesMap.set(res.ruleId, ruleEntry);
+          const fallbackDesc =
+            res.ruleIndex !== undefined && run.tool.driver.rules?.[res.ruleIndex]
+              ? structuredClone(run.tool.driver.rules[res.ruleIndex]!)
+              : { id: resolvedRuleId };
+          ruleEntry = { index: state.rulesMap.size, descriptor: fallbackDesc };
+          state.rulesMap.set(resolvedRuleId, ruleEntry);
         }
         res.ruleIndex = ruleEntry.index;
 
@@ -662,7 +671,7 @@ function computeResultDedupKey(res: SarifResult): string {
   const line = loc?.region?.startLine ?? 0;
   const col = loc?.region?.startColumn ?? 0;
   const hash = res.partialFingerprints?.['primaryLocationLineHash'] ?? '';
-  return `${res.ruleId}|${res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${res.message.text}`;
+  return `${res.ruleId ?? res.ruleIndex ?? ''}|${res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${res.message.text}`;
 }
 
 /**
@@ -703,7 +712,9 @@ export function sarifToGitHubAnnotations(log: SarifLog): string[] {
       if (loc?.region?.endColumn !== undefined) {
         params.push(`endColumn=${loc.region.endColumn}`);
       }
-      params.push(`title=${escapeActionProperty(`${toolName} (${res.ruleId})`)}`);
+      const effectiveRuleId =
+        res.ruleId ?? (res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex]?.id : undefined) ?? 'rule';
+      params.push(`title=${escapeActionProperty(`${toolName} (${effectiveRuleId})`)}`);
 
       const paramBlock = params.length > 0 ? ` ${params.join(',')}` : '';
       lines.push(`::${severity}${paramBlock}::${escapeActionData(res.message.text)}`);
