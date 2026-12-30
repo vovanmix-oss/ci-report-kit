@@ -7,6 +7,11 @@ import type {
 } from './types.js';
 import { escapeXmlAttr, escapeXmlText, parseXmlDocument, type XmlNode } from './xml.js';
 
+function localTag(tag: string): string {
+  const idx = tag.indexOf(':');
+  return idx === -1 ? tag : tag.slice(idx + 1);
+}
+
 export class JUnitBuilder {
   private readonly name?: string;
   private readonly suites: JUnitTestSuite[] = [];
@@ -200,19 +205,20 @@ function formatSeconds(sec: number): string {
 
 /**
  * Parses JUnit XML dialects from Jenkins, Vitest, Jest, Pytest, Maven Surefire, Go, and GitLab CI.
- * Supports both `<testsuites>` and single `<testsuite>` root elements as well as nested `<testsuite>`.
+ * Supports `<testsuites>`, single `<testsuite>`, nested `<testsuite>`, and XML namespace prefixes.
  */
 export function parseJUnit(xml: string): JUnitTestSuites {
   const root = parseXmlDocument(xml);
   const suiteNodes: XmlNode[] = [];
+  const rootTag = localTag(root.tag);
 
-  if (root.tag === 'testsuites') {
+  if (rootTag === 'testsuites') {
     for (const child of root.children) {
-      if (child.tag === 'testsuite') {
+      if (localTag(child.tag) === 'testsuite') {
         collectSuites(child, suiteNodes);
       }
     }
-  } else if (root.tag === 'testsuite') {
+  } else if (rootTag === 'testsuite') {
     collectSuites(root, suiteNodes);
   } else {
     throw new Error(`Unsupported JUnit root element <${root.tag}>; expected <testsuites> or <testsuite>`);
@@ -241,7 +247,7 @@ export function parseJUnit(xml: string): JUnitTestSuites {
   const rootTime = parseOptFloat(root.attributes['time']);
 
   return {
-    ...(root.tag === 'testsuites' && root.attributes['name'] ? { name: root.attributes['name'] } : {}),
+    ...(rootTag === 'testsuites' && root.attributes['name'] ? { name: root.attributes['name'] } : {}),
     tests: suites.length > 0 ? totalTests : (parseOptInt(root.attributes['tests']) ?? 0),
     failures: suites.length > 0 ? totalFailures : (parseOptInt(root.attributes['failures']) ?? 0),
     errors: suites.length > 0 ? totalErrors : (parseOptInt(root.attributes['errors']) ?? 0),
@@ -252,8 +258,8 @@ export function parseJUnit(xml: string): JUnitTestSuites {
 }
 
 function collectSuites(node: XmlNode, acc: XmlNode[]): void {
-  const hasDirectCases = node.children.some((c) => c.tag === 'testcase');
-  const nestedSuites = node.children.filter((c) => c.tag === 'testsuite');
+  const hasDirectCases = node.children.some((c) => localTag(c.tag) === 'testcase');
+  const nestedSuites = node.children.filter((c) => localTag(c.tag) === 'testsuite');
   if (hasDirectCases || nestedSuites.length === 0) {
     acc.push(node);
   }
@@ -269,20 +275,21 @@ function parseSuiteNode(node: XmlNode): JUnitTestSuite {
   let systemErr: string | undefined;
 
   for (const child of node.children) {
-    if (child.tag === 'properties') {
+    const cTag = localTag(child.tag);
+    if (cTag === 'properties') {
       for (const p of child.children) {
-        if (p.tag === 'property' && p.attributes['name']) {
+        if (localTag(p.tag) === 'property' && p.attributes['name']) {
           properties.push({
             name: p.attributes['name'],
             value: p.attributes['value'] ?? p.text,
           });
         }
       }
-    } else if (child.tag === 'testcase') {
+    } else if (cTag === 'testcase') {
       testcases.push(parseTestCaseNode(child));
-    } else if (child.tag === 'system-out') {
+    } else if (cTag === 'system-out') {
       systemOut = child.text;
-    } else if (child.tag === 'system-err') {
+    } else if (cTag === 'system-err') {
       systemErr = child.text;
     }
   }
@@ -334,23 +341,24 @@ function parseTestCaseNode(node: XmlNode): JUnitTestCase {
   let systemErr: string | undefined;
 
   for (const child of node.children) {
-    if (child.tag === 'failure') {
+    const cTag = localTag(child.tag);
+    if (cTag === 'failure') {
       failures.push({
         message: child.attributes['message'] ?? (child.text.trim().split('\n')[0] || 'Test failed'),
         ...(child.attributes['type'] ? { type: child.attributes['type'] } : {}),
         ...(child.text.length > 0 ? { details: child.text } : {}),
       });
-    } else if (child.tag === 'error') {
+    } else if (cTag === 'error') {
       errors.push({
         message: child.attributes['message'] ?? (child.text.trim().split('\n')[0] || 'Test error'),
         ...(child.attributes['type'] ? { type: child.attributes['type'] } : {}),
         ...(child.text.length > 0 ? { details: child.text } : {}),
       });
-    } else if (child.tag === 'skipped') {
+    } else if (cTag === 'skipped') {
       skipped = child.attributes['message'] ? { message: child.attributes['message'] } : true;
-    } else if (child.tag === 'system-out') {
+    } else if (cTag === 'system-out') {
       systemOut = child.text;
-    } else if (child.tag === 'system-err') {
+    } else if (cTag === 'system-err') {
       systemErr = child.text;
     }
   }

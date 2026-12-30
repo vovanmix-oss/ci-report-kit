@@ -14,12 +14,18 @@ const LEVEL_RANK: Record<SarifLevel, number> = {
   none: 0,
 };
 
+const VALID_FAIL_ON_LEVELS = new Set(['error', 'warning', 'note']);
+
 /**
  * Converts an OASIS SARIF 2.1.0 log into a spec-compliant JUnit XML report model
  * so CI dashboards without native SARIF viewers surface static analysis failures.
  */
 export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUnitTestSuites {
-  const thresholdRank = LEVEL_RANK[options?.failOnLevel ?? 'warning'];
+  const failOn = options?.failOnLevel ?? 'warning';
+  if (!VALID_FAIL_ON_LEVELS.has(failOn)) {
+    throw new RangeError(`Invalid failOnLevel "${String(failOn)}"; expected "error", "warning", or "note"`);
+  }
+  const thresholdRank = LEVEL_RANK[failOn];
   const includePassing = options?.includePassingRules ?? true;
   const builder = new JUnitBuilder('SARIF Static Analysis');
 
@@ -29,7 +35,11 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
     const triggeredRules = new Set<string>();
 
     for (const res of run.results) {
-      triggeredRules.add(res.ruleId);
+      const effectiveRuleId =
+        res.ruleId ??
+        (res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex]?.id : undefined) ??
+        'unknown-rule';
+      triggeredRules.add(effectiveRuleId);
       const loc = res.locations?.[0]?.physicalLocation;
       const uri = loc?.artifactLocation.uri;
       const line = loc?.region?.startLine;
@@ -40,8 +50,8 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
 
       if (isSuppressed) {
         cases.push({
-          name: `[${res.ruleId}] ${locLabel}`,
-          classname: `${toolName}.${res.ruleId}`,
+          name: `[${effectiveRuleId}] ${locLabel}`,
+          classname: `${toolName}.${effectiveRuleId}`,
           ...(uri ? { file: uri } : {}),
           ...(line !== undefined ? { line } : {}),
           skipped: { message: 'Suppressed finding' },
@@ -52,7 +62,7 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
       const shouldFail = LEVEL_RANK[level] >= thresholdRank && res.kind !== 'pass' && res.kind !== 'notApplicable';
       if (shouldFail) {
         const detailsLines = [
-          `Rule: ${res.ruleId}`,
+          `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
           `Message: ${res.message.text}`,
@@ -61,22 +71,22 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
         }
         cases.push({
-          name: `[${res.ruleId}] ${locLabel}`,
-          classname: `${toolName}.${res.ruleId}`,
+          name: `[${effectiveRuleId}] ${locLabel}`,
+          classname: `${toolName}.${effectiveRuleId}`,
           ...(uri ? { file: uri } : {}),
           ...(line !== undefined ? { line } : {}),
           failures: [
             {
               message: res.message.text,
-              type: `${level}:${res.ruleId}`,
+              type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join('\n'),
             },
           ],
         });
       } else {
         cases.push({
-          name: `[${res.ruleId}] ${locLabel}`,
-          classname: `${toolName}.${res.ruleId}`,
+          name: `[${effectiveRuleId}] ${locLabel}`,
+          classname: `${toolName}.${effectiveRuleId}`,
           ...(uri ? { file: uri } : {}),
           ...(line !== undefined ? { line } : {}),
         });
@@ -151,14 +161,15 @@ export function junitToSarif(
           }
         }
 
+        const message = item.message || `Test failed: ${tc.name}`;
         builder.addFinding({
           ruleId,
           level: 'error',
-          message: item.message || `Test failed: ${tc.name}`,
+          message,
           ...(file ? { file } : {}),
           ...(startLine !== undefined ? { startLine } : {}),
           ...(startColumn !== undefined ? { startColumn } : {}),
-          ...(item.details ? { lineContentForFingerprint: `${ruleId}:${item.message}` } : {}),
+          lineContentForFingerprint: `${ruleId}:${message}`,
         });
       }
     }

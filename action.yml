@@ -10,7 +10,7 @@ inputs:
     required: true
     default: 'validate'
   inputs:
-    description: 'Space-separated input report file paths'
+    description: 'Whitespace- or newline-separated input report file paths'
     required: true
   output:
     description: 'Optional output file path (-o)'
@@ -37,9 +37,18 @@ runs:
           npm --prefix "${{ github.action_path }}" run build --silent
         fi
         ARGS=("$CRK_CMD")
-        # shellcheck disable=SC2206
-        INPUT_ARR=($CRK_INPUTS)
-        ARGS+=("${INPUT_ARR[@]}")
+        set -f
+        if [[ "$CRK_INPUTS" == *$'\n'* ]]; then
+          while IFS= read -r line; do
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            [ -n "$trimmed" ] && ARGS+=("$trimmed")
+          done <<< "$CRK_INPUTS"
+        else
+          read -r -a INPUT_ARR <<< "$CRK_INPUTS"
+          ARGS+=("${INPUT_ARR[@]}")
+        fi
+        set +f
         if [ -n "$CRK_OUTPUT" ]; then
           ARGS+=("-o" "$CRK_OUTPUT")
         fi

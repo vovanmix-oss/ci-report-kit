@@ -23,7 +23,6 @@ export function stripInvalidXml10Chars(input: string): string {
       continue;
     }
     if (code >= 0xdc00 && code <= 0xdfff) {
-      // Unpaired low surrogate
       continue;
     }
     if (
@@ -119,14 +118,19 @@ export function parseXmlDocument(xml: string): XmlNode {
       const trailing = src.slice(pos);
       if (stack.length > 0) {
         stack[stack.length - 1]!.text += decodeXmlEntities(trailing);
-      } else if (trailing.trim().length > 0 && root === null) {
+      } else if (trailing.trim().length > 0) {
         throw new Error('Unexpected text outside XML root element');
       }
       break;
     }
 
-    if (lt > pos && stack.length > 0) {
-      stack[stack.length - 1]!.text += decodeXmlEntities(src.slice(pos, lt));
+    if (lt > pos) {
+      const chunk = src.slice(pos, lt);
+      if (stack.length > 0) {
+        stack[stack.length - 1]!.text += decodeXmlEntities(chunk);
+      } else if (chunk.trim().length > 0) {
+        throw new Error('Unexpected text outside XML root element');
+      }
     }
 
     // Comment <!-- ... -->
@@ -213,7 +217,7 @@ export function parseXmlDocument(xml: string): XmlNode {
       throw new Error(`Malformed XML tag at offset ${lt}`);
     }
 
-    const attributes: Record<string, string> = {};
+    const attributes = Object.create(null) as Record<string, string>;
     let selfClosing = false;
 
     while (cursor < len) {
@@ -240,8 +244,7 @@ export function parseXmlDocument(xml: string): XmlNode {
 
       while (cursor < len && /\s/.test(src[cursor]!)) cursor++;
       if (src[cursor] !== '=') {
-        attributes[attrName] = '';
-        continue;
+        throw new Error(`Malformed XML attribute "${attrName}" missing "=" in <${tagName}>`);
       }
       cursor++; // skip '='
       while (cursor < len && /\s/.test(src[cursor]!)) cursor++;

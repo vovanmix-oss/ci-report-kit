@@ -92,7 +92,7 @@ export class SarifBuilder {
     this.artifactsMap.set(normalized, {
       index,
       artifact: {
-        location: { uri: normalized, index },
+        location: { uri: normalized, uriBaseId: '%SRCROOT%', index },
         ...metadata,
       },
     });
@@ -220,6 +220,11 @@ export class SarifBuilder {
 
     if (artifacts.length > 0) {
       run.artifacts = artifacts;
+      run.originalUriBaseIds = {
+        '%SRCROOT%': {
+          description: { text: 'Repository root directory' },
+        },
+      };
     }
     if (this.invocations.length > 0) {
       run.invocations = this.invocations.map((inv) => structuredClone(inv));
@@ -314,12 +319,12 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
     }
 
     const artifacts = run['artifacts'];
-    let artifactsCount: number | undefined;
+    let artifactsList: unknown[] | undefined;
     if (artifacts !== undefined) {
       if (!Array.isArray(artifacts)) {
         errors.push({ instancePath: `${runPath}/artifacts`, message: 'artifacts must be an array when present' });
       } else {
-        artifactsCount = artifacts.length;
+        artifactsList = artifacts;
       }
     }
 
@@ -336,13 +341,20 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
         return;
       }
 
-      if (typeof res['ruleId'] !== 'string' || res['ruleId'].trim().length === 0) {
-        errors.push({ instancePath: `${resPath}/ruleId`, message: 'ruleId must be a non-empty string' });
+      if (res['ruleId'] !== undefined) {
+        if (typeof res['ruleId'] !== 'string' || res['ruleId'].trim().length === 0) {
+          errors.push({ instancePath: `${resPath}/ruleId`, message: 'ruleId must be a non-empty string when present' });
+        }
+      } else if (res['ruleIndex'] === undefined) {
+        errors.push({
+          instancePath: `${resPath}/ruleId`,
+          message: 'Result must specify at least ruleId or ruleIndex',
+        });
       }
 
       if (res['ruleIndex'] !== undefined) {
         const ri = res['ruleIndex'];
-        if (typeof ri !== 'number' || !Number.isInteger(ri) || ri < 0 || (rulesCount > 0 && ri >= rulesCount)) {
+        if (typeof ri !== 'number' || !Number.isInteger(ri) || ri < 0 || ri >= rulesCount) {
           errors.push({
             instancePath: `${resPath}/ruleIndex`,
             message: `ruleIndex ${String(ri)} is out of bounds for rules array of length ${rulesCount}`,
@@ -404,12 +416,26 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
                   typeof ai !== 'number' ||
                   !Number.isInteger(ai) ||
                   ai < 0 ||
-                  (artifactsCount !== undefined && ai >= artifactsCount)
+                  artifactsList === undefined ||
+                  ai >= artifactsList.length
                 ) {
                   errors.push({
                     instancePath: `${locPath}/physicalLocation/artifactLocation/index`,
                     message: `artifactLocation.index ${String(ai)} is out of bounds`,
                   });
+                } else {
+                  const targetArt = artifactsList[ai];
+                  if (
+                    isPlainObject(targetArt) &&
+                    isPlainObject(targetArt['location']) &&
+                    typeof targetArt['location']['uri'] === 'string' &&
+                    targetArt['location']['uri'] !== art['uri']
+                  ) {
+                    errors.push({
+                      instancePath: `${locPath}/physicalLocation/artifactLocation/index`,
+                      message: `artifactLocation.index ${ai} points to "${targetArt['location']['uri']}" instead of "${art['uri']}"`,
+                    });
+                  }
                 }
               }
 
@@ -497,6 +523,8 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       seenResults: Set<string>;
       results: SarifResult[];
       invocations: SarifInvocation[];
+      originalUriBaseIds: Record<string, NonNullable<SarifRun['originalUriBaseIds']>[string]>;
+      automationDetails?: SarifRun['automationDetails'];
     }
   >();
 
@@ -513,8 +541,20 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
           seenResults: new Set(),
           results: [],
           invocations: [],
+          originalUriBaseIds: {},
         };
         mergedRuns.set(driverKey, state);
+      }
+
+      if (run.automationDetails && !state.automationDetails) {
+        state.automationDetails = structuredClone(run.automationDetails);
+      }
+      if (run.originalUriBaseIds) {
+        for (const [k, v] of Object.entries(run.originalUriBaseIds)) {
+          if (!state.originalUriBaseIds[k]) {
+            state.originalUriBaseIds[k] = structuredClone(v);
+          }
+        }
       }
 
       for (const rule of run.tool.driver.rules ?? []) {
@@ -528,7 +568,7 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
 
       for (const art of run.artifacts ?? []) {
         const uri = art.location.uri;
-        if (!state.artifactsMap.has(uri)) {
+        if (uri && !state.artifactsMap.has(uri)) {
           const idx = state.artifactsMap.size;
           const cloned = structuredClone(art);
           cloned.location.index = idx;
@@ -542,10 +582,19 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
 
       for (const rawResult of run.results) {
         const res = structuredClone(rawResult);
-        let ruleEntry = state.rulesMap.get(res.ruleId);
+        const resolvedRuleId =
+          res.ruleId ??
+          (res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex]?.id : undefined) ??
+          'unknown-rule';
+        res.ruleId = resolvedRuleId;
+        let ruleEntry = state.rulesMap.get(resolvedRuleId);
         if (!ruleEntry) {
-          ruleEntry = { index: state.rulesMap.size, descriptor: { id: res.ruleId } };
-          state.rulesMap.set(res.ruleId, ruleEntry);
+          const fallbackDesc =
+            res.ruleIndex !== undefined && run.tool.driver.rules?.[res.ruleIndex]
+              ? structuredClone(run.tool.driver.rules[res.ruleIndex]!)
+              : { id: resolvedRuleId };
+          ruleEntry = { index: state.rulesMap.size, descriptor: fallbackDesc };
+          state.rulesMap.set(resolvedRuleId, ruleEntry);
         }
         res.ruleIndex = ruleEntry.index;
 
@@ -557,7 +606,13 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
               const idx = state.artifactsMap.size;
               artEntry = {
                 index: idx,
-                artifact: { location: { uri: artLoc.uri, index: idx } },
+                artifact: {
+                  location: {
+                    uri: artLoc.uri,
+                    ...(artLoc.uriBaseId ? { uriBaseId: artLoc.uriBaseId } : {}),
+                    index: idx,
+                  },
+                },
               };
               state.artifactsMap.set(artLoc.uri, artEntry);
             }
@@ -595,7 +650,11 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       columnKind: 'utf16CodeUnits',
     };
     if (artifacts.length > 0) run.artifacts = artifacts;
+    if (Object.keys(state.originalUriBaseIds).length > 0) {
+      run.originalUriBaseIds = state.originalUriBaseIds;
+    }
     if (state.invocations.length > 0) run.invocations = state.invocations;
+    if (state.automationDetails) run.automationDetails = state.automationDetails;
     runs.push(run);
   }
 
@@ -612,7 +671,7 @@ function computeResultDedupKey(res: SarifResult): string {
   const line = loc?.region?.startLine ?? 0;
   const col = loc?.region?.startColumn ?? 0;
   const hash = res.partialFingerprints?.['primaryLocationLineHash'] ?? '';
-  return `${res.ruleId}|${res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${res.message.text}`;
+  return `${res.ruleId ?? res.ruleIndex ?? ''}|${res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${res.message.text}`;
 }
 
 /**
@@ -653,7 +712,9 @@ export function sarifToGitHubAnnotations(log: SarifLog): string[] {
       if (loc?.region?.endColumn !== undefined) {
         params.push(`endColumn=${loc.region.endColumn}`);
       }
-      params.push(`title=${escapeActionProperty(`${toolName} (${res.ruleId})`)}`);
+      const effectiveRuleId =
+        res.ruleId ?? (res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex]?.id : undefined) ?? 'rule';
+      params.push(`title=${escapeActionProperty(`${toolName} (${effectiveRuleId})`)}`);
 
       const paramBlock = params.length > 0 ? ` ${params.join(',')}` : '';
       lines.push(`::${severity}${paramBlock}::${escapeActionData(res.message.text)}`);

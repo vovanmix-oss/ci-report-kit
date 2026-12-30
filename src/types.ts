@@ -45,9 +45,10 @@ export interface SarifTool {
 }
 
 export interface SarifArtifactLocation {
-  uri: string;
+  uri?: string;
   uriBaseId?: string;
   index?: number;
+  description?: SarifMessage;
 }
 
 export interface SarifArtifactContent {
@@ -122,7 +123,7 @@ export interface SarifInvocation {
 }
 
 export interface SarifResult {
-  ruleId: string;
+  ruleId?: string;
   ruleIndex?: number;
   level?: SarifLevel;
   kind?: SarifKind;
@@ -140,6 +141,7 @@ export interface SarifRun {
   results: SarifResult[];
   artifacts?: SarifArtifact[];
   invocations?: SarifInvocation[];
+  originalUriBaseIds?: Record<string, SarifArtifactLocation>;
   automationDetails?: {
     id?: string;
     guid?: string;
