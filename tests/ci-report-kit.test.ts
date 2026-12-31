@@ -304,6 +304,73 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
     expect(ann[0]).toContain('title=idx-only-tool (IDX001)');
   });
 
+  it('accepts OASIS SARIF 2.1.0 index-only artifactLocation, offset-only regions, DOCTYPE XML comments, extensions merge, and strict sha256Hex', async () => {
+    const indexAndOffsetLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: {
+            driver: { name: 'offset-scanner', version: '1.0.0', rules: [{ id: 'OFF01' }] },
+            extensions: [{ name: 'ext-pack', version: '2.0.0' }],
+          },
+          columnKind: 'unicodeCodePoints' as const,
+          artifacts: [{ location: { uri: 'src/binary.wasm', index: 0 } }],
+          results: [
+            {
+              ruleId: 'OFF01',
+              message: { text: 'Offset match' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { index: 0 },
+                    region: { byteOffset: 128, byteLength: 16 },
+                  },
+                },
+              ],
+            },
+            {
+              ruleId: 'OFF01',
+              message: { text: 'Char offset match' },
+              locations: [
+                {
+                  physicalLocation: {
+                    artifactLocation: { uri: 'src/binary.wasm', index: 0 },
+                    region: { charOffset: 10, charLength: 4 },
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(validateSarifLog(indexAndOffsetLog).valid).toBe(true);
+    const merged = mergeSarifLogs([indexAndOffsetLog]);
+    expect(validateSarifLog(merged).valid).toBe(true);
+    expect(merged.runs[0]?.tool.extensions).toEqual([{ name: 'ext-pack', version: '2.0.0' }]);
+    expect(merged.runs[0]?.columnKind).toBe('unicodeCodePoints');
+    expect(merged.runs[0]?.results[0]?.locations?.[0]?.physicalLocation?.artifactLocation.uri).toBe('src/binary.wasm');
+
+    const badRegionLog = structuredClone(indexAndOffsetLog);
+    badRegionLog.runs[0]!.results[0]!.locations![0]!.physicalLocation!.region = {} as never;
+    expect(validateSarifLog(badRegionLog).valid).toBe(false);
+
+    const doctypeWithCommentXml =
+      '<!DOCTYPE testsuite [<!-- tricky > bracket --><!ENTITY foo "bar">]><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"><testcase name="t1"/></testsuite>';
+    const parsedSuites = parseJUnit(doctypeWithCommentXml);
+    expect(parsedSuites.tests).toBe(1);
+    expect(parsedSuites.suites[0]?.testcases[0]?.name).toBe('t1');
+
+    const origCrypto = globalThis.crypto;
+    Object.defineProperty(globalThis, 'crypto', { value: undefined, configurable: true });
+    try {
+      await expect(sha256Hex('test')).rejects.toThrow(/Web Crypto API/);
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', { value: origCrypto, configurable: true });
+    }
+  });
+
   it('executes CLI both in-process and via a node_modules/.bin-style symlink', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'ci-report-kit-'));
     try {
@@ -331,5 +398,65 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('handles artifacts without location, keeps distinct columnKind runs separate when merging, and skips PIs in DOCTYPE', () => {
+    const noLocLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'scanner', version: '1.0.0' } },
+          artifacts: [{} as any],
+          results: [
+            {
+              ruleId: 'R1',
+              message: { text: 'msg' },
+              locations: [{ physicalLocation: { artifactLocation: { index: 0 } } }],
+            },
+          ],
+        },
+      ],
+    };
+    expect(validateSarifLog(noLocLog).valid).toBe(true);
+    expect(() => mergeSarifLogs([noLocLog])).not.toThrow();
+
+    const badArtLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'scanner', version: '1.0.0' } },
+          artifacts: [{ location: { uri: '' } }],
+          results: [],
+        },
+      ],
+    };
+    expect(validateSarifLog(badArtLog).valid).toBe(false);
+
+    const logUcp = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'dup-tool', version: '1.0.0' } },
+          columnKind: 'unicodeCodePoints' as const,
+          results: [{ ruleId: 'R1', message: { text: 'ucp' }, locations: [{ physicalLocation: { artifactLocation: { uri: 'a.ts' }, region: { startLine: 1, startColumn: 5 } } }] }],
+        },
+      ],
+    };
+    const logUtf16 = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'dup-tool', version: '1.0.0' } },
+          columnKind: 'utf16CodeUnits' as const,
+          results: [{ ruleId: 'R2', message: { text: 'utf16' }, locations: [{ physicalLocation: { artifactLocation: { uri: 'b.ts' }, region: { startLine: 1, startColumn: 6 } } }] }],
+        },
+      ],
+    };
+    const mergedCols = mergeSarifLogs([logUcp, logUtf16]);
+    expect(mergedCols.runs).toHaveLength(2);
+    expect(mergedCols.runs.map((r) => r.columnKind).sort()).toEqual(['unicodeCodePoints', 'utf16CodeUnits']);
+
+    const parsed = parseJUnit('<!DOCTYPE testsuite [<?target > data?>]><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"><testcase name="t"/></testsuite>');
+    expect(parsed.suites[0]?.tests).toBe(1);
   });
 });
