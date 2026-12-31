@@ -7,7 +7,7 @@ Built to replace legacy CommonJS-only reporting libraries (`node-sarif-builder`,
 ## Highlights
 
 - **0 runtime dependencies:** Pure Web-Standards core (`TextEncoder`, `crypto.subtle`, iterative XXE-immune XML 1.0 parser) runs identically in Cloudflare Workers, Deno, Bun, and Node.js.
-- **Spec-validated OASIS SARIF 2.1.0:** Automatic `ruleIndex` and `artifactLocation.index` wiring, workspace path normalization, JSON Pointer structural validator (`validateSarifLog`), matrix run deduplication (`mergeSarifLogs`), and GitHub Code Scanning `partialFingerprints.primaryLocationLineHash`.
+- **Spec-validated OASIS SARIF 2.1.0:** Automatic `ruleIndex` and `artifactLocation.index` wiring, workspace path normalization, instance-path structural validator (`validateSarifLog`), matrix run deduplication (`mergeSarifLogs`), and GitHub Code Scanning `partialFingerprints.primaryLocationLineHash`.
 - **Strict XML 1.0 JUnit Dialect Engine:** Strips forbidden XML 1.0 control bytes and unpaired UTF-16 surrogates, splits nested `]]>` CDATA sequences safely, parses Jenkins/Vitest/Pytest/Surefire/GitLab dialects, and merges sharded CI runs.
 - **Bidirectional SARIF <-> JUnit + GitHub Annotations:** Convert SARIF static-analysis findings into JUnit `<testsuite>` XML for CI dashboards without SARIF viewers, extract `file:line:col` stack locations from JUnit failures into SARIF 2.1.0, or emit escaped `::error` / `::warning` GitHub Actions annotations.
 
