@@ -459,4 +459,77 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
     const parsed = parseJUnit('<!DOCTYPE testsuite [<?target > data?>]><testsuite name="s" tests="1" failures="0" errors="0" skipped="0"><testcase name="t"/></testsuite>');
     expect(parsed.suites[0]?.tests).toBe(1);
   });
+
+  it('guards location-less physicalLocation, inherits rule.defaultConfiguration.level, preserves Windows drive stack paths, and validates message.id / SemVer', () => {
+    const ruleDefaultErrorLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: {
+            driver: {
+              name: 'codeql-style',
+              rules: [{ id: 'ERR_DEFAULT', defaultConfiguration: { level: 'error' as const } }],
+            },
+          },
+          results: [
+            {
+              ruleId: 'ERR_DEFAULT',
+              message: { text: 'Rule-level error without result.level' },
+              locations: [{ physicalLocation: { address: { absoluteAddress: 4096 } } as any }],
+            },
+          ],
+        },
+      ],
+    };
+    expect(validateSarifLog(ruleDefaultErrorLog).valid).toBe(true);
+    const merged = mergeSarifLogs([ruleDefaultErrorLog]);
+    expect(merged.runs[0]?.results).toHaveLength(1);
+
+    const junit = sarifToJUnit(ruleDefaultErrorLog, { failOnLevel: 'error' });
+    expect(junit.failures).toBe(1);
+
+    const annotations = sarifToGitHubAnnotations(ruleDefaultErrorLog);
+    expect(annotations[0]).toMatch(/^::error /);
+
+    // Windows stack trace drive letter stripping against workspaceRoot
+    const winReport = new JUnitBuilder('Windows Vitest')
+      .addSuite({
+        name: 'win',
+        testcases: [
+          {
+            name: 'fails on windows runner',
+            classname: 'win.app',
+            failures: [
+              {
+                message: 'Boom',
+                details: 'Error: Boom\n    at Object.<anonymous> (C:\\Users\\dev\\repo\\src\\app.ts:42:7)',
+              },
+            ],
+          },
+        ],
+      })
+      .build();
+    const winSarif = junitToSarif(winReport, { workspaceRoot: 'C:\\Users\\dev\\repo' });
+    const phys = winSarif.runs[0]?.results[0]?.locations?.[0]?.physicalLocation;
+    expect(phys?.artifactLocation.uri).toBe('src/app.ts');
+    expect(phys?.region?.startLine).toBe(42);
+    expect(phys?.region?.startColumn).toBe(7);
+
+    // Non-SemVer toolVersion omits driver.semanticVersion; SemVer emits it
+    const nonSemver = new SarifBuilder({ toolName: 'custom', toolVersion: 'build-20261230' }).build();
+    expect(nonSemver.runs[0]?.tool.driver.version).toBe('build-20261230');
+    expect(nonSemver.runs[0]?.tool.driver.semanticVersion).toBeUndefined();
+
+    // OASIS SARIF 2.1.0 §3.11.8 message.id-only result
+    const msgIdLog = {
+      version: '2.1.0' as const,
+      runs: [
+        {
+          tool: { driver: { name: 'msg-id-tool', rules: [{ id: 'M1' }] } },
+          results: [{ ruleId: 'M1', message: { id: 'default' } as any }],
+        },
+      ],
+    };
+    expect(validateSarifLog(msgIdLog).valid).toBe(true);
+  });
 });

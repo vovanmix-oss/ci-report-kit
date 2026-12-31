@@ -1,6 +1,6 @@
 {
   "name": "ci-report-kit",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Zero-dependency OASIS SARIF 2.1.0 and JUnit XML builder, parser, merger, deterministic fingerprinter, and GitHub Actions annotator for Node, Bun, Deno, and Web runtimes.",
   "license": "MIT",
   "author": "vovanmix",

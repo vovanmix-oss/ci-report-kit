@@ -208,7 +208,14 @@ export class SarifBuilder {
       tool: {
         driver: {
           name: this.opts.toolName,
-          ...(this.opts.toolVersion ? { version: this.opts.toolVersion, semanticVersion: this.opts.toolVersion } : {}),
+          ...(this.opts.toolVersion
+            ? {
+                version: this.opts.toolVersion,
+                ...(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(this.opts.toolVersion)
+                  ? { semanticVersion: this.opts.toolVersion }
+                  : {}),
+              }
+            : {}),
           ...(this.opts.informationUri ? { informationUri: this.opts.informationUri } : {}),
           ...(this.opts.organization ? { organization: this.opts.organization } : {}),
           ...(rules.length > 0 ? { rules } : {}),
@@ -399,8 +406,14 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
         });
       }
 
-      if (!isPlainObject(res['message']) || typeof res['message']['text'] !== 'string') {
-        errors.push({ instancePath: `${resPath}/message/text`, message: 'message.text must be a string' });
+      if (
+        !isPlainObject(res['message']) ||
+        (typeof res['message']['text'] !== 'string' && typeof res['message']['id'] !== 'string')
+      ) {
+        errors.push({
+          instancePath: `${resPath}/message/text`,
+          message: 'message must specify a string message.text or message.id',
+        });
       }
 
       if (res['locations'] !== undefined) {
@@ -420,7 +433,9 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
                 return;
               }
               const art = phys['artifactLocation'];
-              if (!isPlainObject(art)) {
+              if (art === undefined && isPlainObject(phys['address'])) {
+                // OASIS SARIF 2.1.0 §3.29.3 allows address-only physicalLocation without artifactLocation
+              } else if (!isPlainObject(art)) {
                 errors.push({
                   instancePath: `${locPath}/physicalLocation/artifactLocation`,
                   message: 'artifactLocation must be an object',
@@ -707,7 +722,8 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
           }
         }
 
-        const dedupKey = computeResultDedupKey(res);
+        const effectiveLevel = resolveEffectiveResultLevel(res, run);
+        const dedupKey = computeResultDedupKey(res, effectiveLevel);
         if (deduplicate && state.seenResults.has(dedupKey)) {
           continue;
         }
@@ -754,13 +770,39 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
   };
 }
 
-function computeResultDedupKey(res: SarifResult): string {
+/**
+ * Resolves a SARIF result's effective level per OASIS SARIF 2.1.0 §3.27.10,
+ * inheriting `defaultConfiguration.level` from its rule descriptor when `result.level` is omitted.
+ */
+export function resolveEffectiveResultLevel(
+  res: SarifResult,
+  run: SarifRun,
+  rulesById?: ReadonlyMap<string, SarifReportingDescriptor>,
+): SarifLevel {
+  if (res.level !== undefined) return res.level;
+  const indexedRule = res.ruleIndex !== undefined ? run.tool.driver.rules?.[res.ruleIndex] : undefined;
+  const rule =
+    indexedRule ??
+    (res.ruleId
+      ? rulesById
+        ? rulesById.get(res.ruleId)
+        : run.tool.driver.rules?.find((r) => r.id === res.ruleId)
+      : undefined);
+  return rule?.defaultConfiguration?.level ?? 'warning';
+}
+
+function getResultMessageText(res: SarifResult): string {
+  const msg = res.message as { text?: string; id?: string } | undefined;
+  return msg?.text ?? msg?.id ?? '';
+}
+
+function computeResultDedupKey(res: SarifResult, effectiveLevel?: SarifLevel): string {
   const loc = res.locations?.[0]?.physicalLocation;
-  const uri = loc?.artifactLocation.uri ?? '';
+  const uri = loc?.artifactLocation?.uri ?? '';
   const line = loc?.region?.startLine ?? 0;
   const col = loc?.region?.startColumn ?? 0;
   const hash = res.partialFingerprints?.['primaryLocationLineHash'] ?? '';
-  return `${res.ruleId ?? res.ruleIndex ?? ''}|${res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${res.message.text}`;
+  return `${res.ruleId ?? res.ruleIndex ?? ''}|${effectiveLevel ?? res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${getResultMessageText(res)}`;
 }
 
 /**
@@ -771,16 +813,18 @@ export function sarifToGitHubAnnotations(log: SarifLog): string[] {
   const lines: string[] = [];
   for (const run of log.runs) {
     const toolName = run.tool.driver.name;
+    const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     for (const res of run.results) {
       if (res.suppressions && res.suppressions.length > 0) continue;
-      if (res.level === 'none' || res.kind === 'pass' || res.kind === 'notApplicable') continue;
+      const effectiveLevel = resolveEffectiveResultLevel(res, run, rulesById);
+      if (effectiveLevel === 'none' || res.kind === 'pass' || res.kind === 'notApplicable') continue;
 
       const severity =
-        res.level === 'error' ? 'error' : res.level === 'note' ? 'notice' : 'warning';
+        effectiveLevel === 'error' ? 'error' : effectiveLevel === 'note' ? 'notice' : 'warning';
       const loc = res.locations?.[0]?.physicalLocation;
       const params: string[] = [];
 
-      if (loc?.artifactLocation.uri) {
+      if (loc?.artifactLocation?.uri) {
         let decodedUri = loc.artifactLocation.uri;
         try {
           decodedUri = decodeURIComponent(decodedUri);
@@ -806,7 +850,7 @@ export function sarifToGitHubAnnotations(log: SarifLog): string[] {
       params.push(`title=${escapeActionProperty(`${toolName} (${effectiveRuleId})`)}`);
 
       const paramBlock = params.length > 0 ? ` ${params.join(',')}` : '';
-      lines.push(`::${severity}${paramBlock}::${escapeActionData(res.message.text)}`);
+      lines.push(`::${severity}${paramBlock}::${escapeActionData(getResultMessageText(res))}`);
     }
   }
   return lines;
