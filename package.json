@@ -18,7 +18,7 @@
     }
   },
   "bin": {
-    "ci-report-kit": "./dist/cli.js"
+    "ci-report-kit": "dist/cli.js"
   },
   "files": [
     "dist",
