@@ -74,11 +74,19 @@ npx ci-report-kit annotate combined.sarif
 ## GitHub Action
 
 ```yaml
-- uses: vovanmix-oss/ci-report-kit@v0.1.0
+- uses: vovanmix-oss/ci-report-kit@v1
   with:
     command: merge-sarif
     inputs: 'reports/linux.sarif reports/macos.sarif'
     output: 'reports/merged.sarif'
+```
+
+## Real-World Corpus & Benchmark Proof (`npm run verify:real`)
+
+Reproduce multi-shard CodeQL/ESLint SARIF 2.1.0 deduplication, spec validation, and bidirectional SARIF <-> JUnit XML 1.0 round-trip throughput (1,000+ findings) in one command:
+
+```bash
+npm run build && npm run verify:real
 ```
 
 ## Ecosystem (`vovanmix-oss`)

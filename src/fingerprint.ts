@@ -21,7 +21,15 @@ export function fnv1a64Hex(input: string): string {
  */
 export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
-  const subtle = globalThis.crypto?.subtle;
+  let subtle: { digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } | undefined = globalThis.crypto?.subtle;
+  if (!subtle && !Object.prototype.hasOwnProperty.call(globalThis, 'crypto')) {
+    try {
+      const nodeCrypto = (await import('node:' + 'crypto')) as { webcrypto?: { subtle?: { digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } } };
+      subtle = nodeCrypto.webcrypto?.subtle;
+    } catch {
+      // ignore if non-Node runtime without Web Crypto
+    }
+  }
   if (!subtle) {
     throw new Error('Web Crypto API (globalThis.crypto.subtle) is required for sha256Hex');
   }
