@@ -1,0 +1,21 @@
+# ci-report-kit
+
+Zero-dependency OASIS SARIF 2.1.0 and JUnit XML 1.0 builder, validator, multi-shard merger, bidirectional converter, deterministic line fingerprinter, and GitHub Actions annotator.
+
+## Install
+- `npm install -D ci-report-kit`
+
+## Programmatic API (`ci-report-kit`, `ci-report-kit/node`)
+- `SarifBuilder`, `validateSarifLog(input)`, `mergeSarifLogs(logs)`, `sarifToGitHubAnnotations(log)`
+- `JUnitBuilder`, `parseJUnit(xml)`, `serializeJUnit(report)`, `mergeJUnitReports(reports)`
+- `sarifToJUnit(log, options?)`, `junitToSarif(junit, options?)`
+- `computeLineFingerprint(...)`, `normalizeArtifactUri(...)`
+
+## CLI (`ci-report-kit`)
+- `ci-report-kit validate <file.sarif|file.xml> [--json]`
+- `ci-report-kit merge-sarif <a.sarif> <b.sarif> [-o out.sarif]`
+- `ci-report-kit merge-junit <a.xml> <b.xml> [-o out.xml]`
+- `ci-report-kit sarif-to-junit <in.sarif> [-o out.xml] [--fail-on error|warning|note]`
+- `ci-report-kit junit-to-sarif <in.xml> [-o out.sarif] [--tool name]`
+- `ci-report-kit annotate <in.sarif>`
+- Exit codes: `0` valid/success, `1` validation failure, `2` usage/IO/parse error.

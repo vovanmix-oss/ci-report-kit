@@ -128,20 +128,22 @@ export class SarifBuilder {
     if (input.file) {
       const normalizedUri = normalizeArtifactUri(input.file, this.opts.workspaceRoot);
       const artifactIndex = this.addArtifact(normalizedUri);
-      const startLine = input.startLine !== undefined ? Math.max(1, Math.trunc(input.startLine)) : undefined;
-      const startColumn = input.startColumn !== undefined ? Math.max(1, Math.trunc(input.startColumn)) : undefined;
+      const startLine =
+        input.startLine !== undefined && Number.isFinite(input.startLine)
+          ? Math.max(1, Math.trunc(input.startLine))
+          : undefined;
+      const startColumn =
+        input.startColumn !== undefined && Number.isFinite(input.startColumn)
+          ? Math.max(1, Math.trunc(input.startColumn))
+          : undefined;
       const endLine =
-        input.endLine !== undefined && startLine !== undefined
+        input.endLine !== undefined && Number.isFinite(input.endLine) && startLine !== undefined
           ? Math.max(startLine, Math.trunc(input.endLine))
           : undefined;
+      const sameLine = endLine === undefined || (startLine !== undefined && endLine === startLine);
       const endColumn =
-        input.endColumn !== undefined
-          ? Math.max(
-              endLine !== undefined && startLine !== undefined && endLine === startLine && startColumn !== undefined
-                ? startColumn
-                : 1,
-              Math.trunc(input.endColumn),
-            )
+        input.endColumn !== undefined && Number.isFinite(input.endColumn)
+          ? Math.max(sameLine && startColumn !== undefined ? startColumn : 1, Math.trunc(input.endColumn))
           : undefined;
 
       result.locations = [

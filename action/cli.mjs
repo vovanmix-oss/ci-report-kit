@@ -738,13 +738,11 @@ var SarifBuilder = class {
     if (input.file) {
       const normalizedUri = normalizeArtifactUri(input.file, this.opts.workspaceRoot);
       const artifactIndex = this.addArtifact(normalizedUri);
-      const startLine = input.startLine !== void 0 ? Math.max(1, Math.trunc(input.startLine)) : void 0;
-      const startColumn = input.startColumn !== void 0 ? Math.max(1, Math.trunc(input.startColumn)) : void 0;
-      const endLine = input.endLine !== void 0 && startLine !== void 0 ? Math.max(startLine, Math.trunc(input.endLine)) : void 0;
-      const endColumn = input.endColumn !== void 0 ? Math.max(
-        endLine !== void 0 && startLine !== void 0 && endLine === startLine && startColumn !== void 0 ? startColumn : 1,
-        Math.trunc(input.endColumn)
-      ) : void 0;
+      const startLine = input.startLine !== void 0 && Number.isFinite(input.startLine) ? Math.max(1, Math.trunc(input.startLine)) : void 0;
+      const startColumn = input.startColumn !== void 0 && Number.isFinite(input.startColumn) ? Math.max(1, Math.trunc(input.startColumn)) : void 0;
+      const endLine = input.endLine !== void 0 && Number.isFinite(input.endLine) && startLine !== void 0 ? Math.max(startLine, Math.trunc(input.endLine)) : void 0;
+      const sameLine = endLine === void 0 || startLine !== void 0 && endLine === startLine;
+      const endColumn = input.endColumn !== void 0 && Number.isFinite(input.endColumn) ? Math.max(sameLine && startColumn !== void 0 ? startColumn : 1, Math.trunc(input.endColumn)) : void 0;
       result.locations = [
         {
           physicalLocation: {
@@ -1509,7 +1507,7 @@ async function writeJUnitFile(filePath, report) {
 var HELP = `ci-report-kit \u2014 Zero-dependency OASIS SARIF 2.1.0 & JUnit XML toolkit
 
 Usage:
-  ci-report-kit validate <file.sarif|file.xml>
+  ci-report-kit validate <file.sarif|file.xml> [--json]
   ci-report-kit merge-sarif <input1.sarif> <input2.sarif> [...] -o <out.sarif>
   ci-report-kit merge-junit <input1.xml> <input2.xml> [...] -o <out.xml>
   ci-report-kit sarif-to-junit <input.sarif> [-o <out.xml>] [--fail-on error|warning|note]
@@ -1526,28 +1524,59 @@ async function runCli(argv) {
   try {
     switch (cmd) {
       case "validate": {
-        const { inputs } = parseIoArgs(rest, /* @__PURE__ */ new Set());
+        const { inputs, bools } = parseIoArgs(rest, /* @__PURE__ */ new Set(), /* @__PURE__ */ new Set(["json"]));
+        const asJson = bools.has("json");
         const target = inputs[0];
         if (!target) throw new Error("validate requires a file path");
         const raw = await readFile2(target, "utf8");
         if (raw.trimStart().startsWith("<")) {
           const parsed = parseJUnit(raw);
-          process.stdout.write(
-            `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)
+          if (asJson) {
+            process.stdout.write(
+              JSON.stringify(
+                {
+                  valid: true,
+                  format: "junit",
+                  summary: {
+                    suites: parsed.suites.length,
+                    tests: parsed.tests,
+                    failures: parsed.failures,
+                    errors: parsed.errors
+                  },
+                  errors: []
+                },
+                null,
+                2
+              ) + "\n"
+            );
+          } else {
+            process.stdout.write(
+              `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)
 `
-          );
+            );
+          }
           return 0;
         }
         const json = JSON.parse(raw);
         const res = validateSarifLog(json);
         if (!res.valid) {
-          for (const err of res.errors) {
-            process.stderr.write(`ERROR ${err.instancePath || "/"}: ${err.message}
+          if (asJson) {
+            process.stdout.write(
+              JSON.stringify({ valid: false, format: "sarif", errors: res.errors }, null, 2) + "\n"
+            );
+          } else {
+            for (const err of res.errors) {
+              process.stderr.write(`ERROR ${err.instancePath || "/"}: ${err.message}
 `);
+            }
           }
           return 1;
         }
-        process.stdout.write("Valid OASIS SARIF 2.1.0 log\n");
+        if (asJson) {
+          process.stdout.write(JSON.stringify({ valid: true, format: "sarif", errors: [] }, null, 2) + "\n");
+        } else {
+          process.stdout.write("Valid OASIS SARIF 2.1.0 log\n");
+        }
         return 0;
       }
       case "merge-sarif": {
@@ -1625,7 +1654,7 @@ async function runCli(argv) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`ci-report-kit error: ${msg}
 `);
-    return 1;
+    return 2;
   }
 }
 function normalizeArgv(args) {
@@ -1642,10 +1671,11 @@ function normalizeArgv(args) {
   }
   return out;
 }
-function parseIoArgs(rawArgs, allowedFlags) {
+function parseIoArgs(rawArgs, allowedFlags, allowedBools = /* @__PURE__ */ new Set()) {
   const args = normalizeArgv(rawArgs);
   const inputs = [];
   const flags = /* @__PURE__ */ Object.create(null);
+  const bools = /* @__PURE__ */ new Set();
   let output;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -1659,20 +1689,23 @@ function parseIoArgs(rawArgs, allowedFlags) {
       output = args[++i];
     } else if (arg.startsWith("--")) {
       const name = arg.slice(2);
-      if (!allowedFlags.has(name)) {
+      if (allowedBools.has(name)) {
+        bools.add(name);
+      } else if (allowedFlags.has(name)) {
+        if (i + 1 >= args.length) {
+          throw new Error(`Flag "${arg}" requires a value`);
+        }
+        flags[name] = args[++i];
+      } else {
         throw new Error(`Unknown or unsupported flag "${arg}"`);
       }
-      if (i + 1 >= args.length) {
-        throw new Error(`Flag "${arg}" requires a value`);
-      }
-      flags[name] = args[++i];
     } else if (arg.startsWith("-")) {
       throw new Error(`Unknown flag "${arg}"`);
     } else {
       inputs.push(arg);
     }
   }
-  return { inputs, output, flags };
+  return { inputs, output, flags, bools };
 }
 function isDirectCliExecution(metaUrl, argv1) {
   if (!argv1) return false;

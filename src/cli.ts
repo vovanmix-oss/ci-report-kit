@@ -11,7 +11,7 @@ import { mergeSarifLogs, sarifToGitHubAnnotations, validateSarifLog } from './sa
 const HELP = `ci-report-kit — Zero-dependency OASIS SARIF 2.1.0 & JUnit XML toolkit
 
 Usage:
-  ci-report-kit validate <file.sarif|file.xml>
+  ci-report-kit validate <file.sarif|file.xml> [--json]
   ci-report-kit merge-sarif <input1.sarif> <input2.sarif> [...] -o <out.sarif>
   ci-report-kit merge-junit <input1.xml> <input2.xml> [...] -o <out.xml>
   ci-report-kit sarif-to-junit <input.sarif> [-o <out.xml>] [--fail-on error|warning|note]
@@ -31,26 +31,57 @@ export async function runCli(argv: string[]): Promise<number> {
   try {
     switch (cmd) {
       case 'validate': {
-        const { inputs } = parseIoArgs(rest, new Set());
+        const { inputs, bools } = parseIoArgs(rest, new Set(), new Set(['json']));
+        const asJson = bools.has('json');
         const target = inputs[0];
         if (!target) throw new Error('validate requires a file path');
         const raw = await readFile(target, 'utf8');
         if (raw.trimStart().startsWith('<')) {
           const parsed = parseJUnit(raw);
-          process.stdout.write(
-            `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)\n`,
-          );
+          if (asJson) {
+            process.stdout.write(
+              JSON.stringify(
+                {
+                  valid: true,
+                  format: 'junit',
+                  summary: {
+                    suites: parsed.suites.length,
+                    tests: parsed.tests,
+                    failures: parsed.failures,
+                    errors: parsed.errors,
+                  },
+                  errors: [],
+                },
+                null,
+                2,
+              ) + '\n',
+            );
+          } else {
+            process.stdout.write(
+              `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)\n`,
+            );
+          }
           return 0;
         }
         const json: unknown = JSON.parse(raw);
         const res = validateSarifLog(json);
         if (!res.valid) {
-          for (const err of res.errors) {
-            process.stderr.write(`ERROR ${err.instancePath || '/'}: ${err.message}\n`);
+          if (asJson) {
+            process.stdout.write(
+              JSON.stringify({ valid: false, format: 'sarif', errors: res.errors }, null, 2) + '\n',
+            );
+          } else {
+            for (const err of res.errors) {
+              process.stderr.write(`ERROR ${err.instancePath || '/'}: ${err.message}\n`);
+            }
           }
           return 1;
         }
-        process.stdout.write('Valid OASIS SARIF 2.1.0 log\n');
+        if (asJson) {
+          process.stdout.write(JSON.stringify({ valid: true, format: 'sarif', errors: [] }, null, 2) + '\n');
+        } else {
+          process.stdout.write('Valid OASIS SARIF 2.1.0 log\n');
+        }
         return 0;
       }
 
@@ -133,7 +164,7 @@ export async function runCli(argv: string[]): Promise<number> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`ci-report-kit error: ${msg}\n`);
-    return 1;
+    return 2;
   }
 }
 
@@ -155,14 +186,17 @@ function normalizeArgv(args: readonly string[]): string[] {
 function parseIoArgs(
   rawArgs: readonly string[],
   allowedFlags: ReadonlySet<string>,
+  allowedBools: ReadonlySet<string> = new Set(),
 ): {
   inputs: string[];
   output?: string;
   flags: Record<string, string>;
+  bools: Set<string>;
 } {
   const args = normalizeArgv(rawArgs);
   const inputs: string[] = [];
   const flags = Object.create(null) as Record<string, string>;
+  const bools = new Set<string>();
   let output: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
@@ -177,20 +211,23 @@ function parseIoArgs(
       output = args[++i]!;
     } else if (arg.startsWith('--')) {
       const name = arg.slice(2);
-      if (!allowedFlags.has(name)) {
+      if (allowedBools.has(name)) {
+        bools.add(name);
+      } else if (allowedFlags.has(name)) {
+        if (i + 1 >= args.length) {
+          throw new Error(`Flag "${arg}" requires a value`);
+        }
+        flags[name] = args[++i]!;
+      } else {
         throw new Error(`Unknown or unsupported flag "${arg}"`);
       }
-      if (i + 1 >= args.length) {
-        throw new Error(`Flag "${arg}" requires a value`);
-      }
-      flags[name] = args[++i]!;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown flag "${arg}"`);
     } else {
       inputs.push(arg);
     }
   }
-  return { inputs, output, flags };
+  return { inputs, output, flags, bools };
 }
 
 function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {

@@ -382,11 +382,11 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
       await writeFile(sarifPath, JSON.stringify(log), 'utf8');
 
       expect(await runCli(['validate', sarifPath])).toBe(0);
-      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', 'bogus'])).toBe(1);
-      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', ''])).toBe(1);
-      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on=bogus'])).toBe(1);
-      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', '-foo'])).toBe(1);
-      expect(await runCli(['sarif-to-junit', sarifPath, '--unknown-flag', '1'])).toBe(1);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', 'bogus'])).toBe(2);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', ''])).toBe(2);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on=bogus'])).toBe(2);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--fail-on', '-foo'])).toBe(2);
+      expect(await runCli(['sarif-to-junit', sarifPath, '--unknown-flag', '1'])).toBe(2);
       expect(await runCli(['sarif-to-junit', sarifPath, '-o', junitPath])).toBe(0);
       expect(await runCli(['validate', junitPath])).toBe(0);
 
@@ -531,5 +531,36 @@ describe('ci-report-kit — JUnit XML dialects, conversion guards & symlinked CL
       ],
     };
     expect(validateSarifLog(msgIdLog).valid).toBe(true);
+  });
+});
+
+describe('ci-report-kit v0.1.3 hardening: region clamping, CLI --json, and exit code 2', () => {
+  it('clamps endColumn >= startColumn when endLine is omitted and ignores NaN coordinates', () => {
+    const log = new SarifBuilder({ toolName: 'demo' })
+      .addFinding({
+        ruleId: 'R1',
+        message: 'Single-line region',
+        file: 'src/a.ts',
+        startLine: 5,
+        startColumn: 12,
+        endColumn: 4,
+      })
+      .addFinding({
+        ruleId: 'R2',
+        message: 'NaN coordinates',
+        file: 'src/b.ts',
+        startLine: Number.NaN,
+        startColumn: Number.POSITIVE_INFINITY,
+      })
+      .build();
+    const res = validateSarifLog(log);
+    expect(res.valid).toBe(true);
+    expect(log.runs[0]?.results[0]?.locations?.[0]?.physicalLocation?.region?.endColumn).toBe(12);
+    expect(log.runs[0]?.results[1]?.locations?.[0]?.physicalLocation?.region).toBeUndefined();
+  });
+
+  it('returns exit code 2 on unknown CLI command or bad flag', async () => {
+    expect(await runCli(['nope'])).toBe(2);
+    expect(await runCli(['validate', '--unknown'])).toBe(2);
   });
 });
