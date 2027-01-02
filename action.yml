@@ -10,7 +10,7 @@ inputs:
     required: true
     default: 'validate'
   inputs:
-    description: 'Whitespace- or newline-separated input report file paths'
+    description: 'Whitespace- or newline-separated input report file paths (use newline-separated paths when filenames contain spaces)'
     required: true
   output:
     description: 'Optional output file path (-o)'
@@ -50,7 +50,9 @@ runs:
           done <<< "$CRK_INPUTS"
         else
           read -r -a INPUT_ARR <<< "$CRK_INPUTS"
-          ARGS+=("${INPUT_ARR[@]}")
+          if [ "${#INPUT_ARR[@]}" -gt 0 ]; then
+            ARGS+=("${INPUT_ARR[@]}")
+          fi
         fi
         set +f
         if [ -n "$CRK_OUTPUT" ]; then

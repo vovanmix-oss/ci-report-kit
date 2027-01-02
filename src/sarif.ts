@@ -1,6 +1,7 @@
 import { computeLineFingerprint, normalizeArtifactUri } from './fingerprint.js';
 import type {
   SarifArtifact,
+  SarifArtifactLocation,
   SarifFix,
   SarifInvocation,
   SarifKind,
@@ -19,6 +20,17 @@ export const SARIF_SCHEMA_URL =
 
 const VALID_LEVELS = new Set<string>(['error', 'warning', 'note', 'none']);
 const VALID_KINDS = new Set<string>(['notApplicable', 'pass', 'fail', 'review', 'open', 'informational']);
+const VALID_COLUMN_KINDS = new Set<string>(['utf16CodeUnits', 'unicodeCodePoints']);
+
+/**
+ * Per OASIS SARIF 2.1.0 §3.35.3, a suppression entry with `status: "rejected"`
+ * does not suppress the finding. Any accepted, underReview, or status-omitted
+ * suppression actively suppresses the result.
+ */
+export function isActivelySuppressed(res: SarifResult): boolean {
+  if (!res.suppressions || res.suppressions.length === 0) return false;
+  return res.suppressions.some((s) => s.status !== 'rejected');
+}
 
 export interface SarifBuilderOptions {
   toolName: string;
@@ -81,6 +93,10 @@ export class SarifBuilder {
 
   addArtifact(uri: string, metadata?: Omit<SarifArtifact, 'location'>): number {
     const normalized = normalizeArtifactUri(uri, this.opts.workspaceRoot);
+    return this.registerNormalizedArtifact(normalized, metadata);
+  }
+
+  private registerNormalizedArtifact(normalized: string, metadata?: Omit<SarifArtifact, 'location'>): number {
     const existing = this.artifactsMap.get(normalized);
     if (existing) {
       if (metadata) {
@@ -127,7 +143,7 @@ export class SarifBuilder {
 
     if (input.file) {
       const normalizedUri = normalizeArtifactUri(input.file, this.opts.workspaceRoot);
-      const artifactIndex = this.addArtifact(normalizedUri);
+      const artifactIndex = this.registerNormalizedArtifact(normalizedUri);
       const startLine =
         input.startLine !== undefined && Number.isFinite(input.startLine)
           ? Math.max(1, Math.trunc(input.startLine))
@@ -286,6 +302,16 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
       return;
     }
 
+    if (
+      run['columnKind'] !== undefined &&
+      (typeof run['columnKind'] !== 'string' || !VALID_COLUMN_KINDS.has(run['columnKind']))
+    ) {
+      errors.push({
+        instancePath: `${runPath}/columnKind`,
+        message: `Invalid columnKind ${JSON.stringify(run['columnKind'])}; expected "utf16CodeUnits" or "unicodeCodePoints"`,
+      });
+    }
+
     const tool = run['tool'];
     let rulesCount = 0;
     const ruleIds = new Map<string, number>();
@@ -322,6 +348,23 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
             } else {
               ruleIds.set(rule['id'], rIdx);
             }
+            const defaultCfg = rule['defaultConfiguration'];
+            if (defaultCfg !== undefined) {
+              if (!isPlainObject(defaultCfg)) {
+                errors.push({
+                  instancePath: `${rulePath}/defaultConfiguration`,
+                  message: 'defaultConfiguration must be an object when present',
+                });
+              } else if (
+                defaultCfg['level'] !== undefined &&
+                (typeof defaultCfg['level'] !== 'string' || !VALID_LEVELS.has(defaultCfg['level']))
+              ) {
+                errors.push({
+                  instancePath: `${rulePath}/defaultConfiguration/level`,
+                  message: `Invalid rule defaultConfiguration.level ${JSON.stringify(defaultCfg['level'])}`,
+                });
+              }
+            }
           });
         }
       }
@@ -345,7 +388,10 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
             if (!isPlainObject(loc)) {
               errors.push({ instancePath: `${artPath}/location`, message: 'artifact.location must be an object' });
             } else if (loc['uri'] !== undefined && (typeof loc['uri'] !== 'string' || loc['uri'].trim().length === 0)) {
-              errors.push({ instancePath: `${artPath}/location/uri`, message: 'artifact.location.uri must be a non-empty string when present' });
+              errors.push({
+                instancePath: `${artPath}/location/uri`,
+                message: 'artifact.location.uri must be a non-empty string when present',
+              });
             }
           }
         });
@@ -431,7 +477,10 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
             const phys = loc['physicalLocation'];
             if (phys !== undefined) {
               if (!isPlainObject(phys)) {
-                errors.push({ instancePath: `${locPath}/physicalLocation`, message: 'physicalLocation must be an object' });
+                errors.push({
+                  instancePath: `${locPath}/physicalLocation`,
+                  message: 'physicalLocation must be an object',
+                });
                 return;
               }
               const art = phys['artifactLocation'];
@@ -490,6 +539,10 @@ export function validateSarifLog(input: unknown): SarifValidationResult {
               const reg = phys['region'];
               if (reg !== undefined) {
                 validateRegion(reg, `${locPath}/physicalLocation/region`, errors);
+              }
+              const ctxReg = phys['contextRegion'];
+              if (ctxReg !== undefined) {
+                validateRegion(ctxReg, `${locPath}/physicalLocation/contextRegion`, errors);
               }
             }
           });
@@ -608,7 +661,7 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       seenResults: Set<string>;
       results: SarifResult[];
       invocations: SarifInvocation[];
-      originalUriBaseIds: Record<string, NonNullable<SarifRun['originalUriBaseIds']>[string]>;
+      originalUriBaseIds: Map<string, SarifArtifactLocation>;
       automationDetails?: SarifRun['automationDetails'];
       columnKind?: SarifRun['columnKind'];
     }
@@ -629,7 +682,7 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
           seenResults: new Set(),
           results: [],
           invocations: [],
-          originalUriBaseIds: {},
+          originalUriBaseIds: new Map(),
           ...(run.columnKind ? { columnKind: run.columnKind } : {}),
         };
         mergedRuns.set(driverKey, state);
@@ -649,8 +702,8 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       }
       if (run.originalUriBaseIds) {
         for (const [k, v] of Object.entries(run.originalUriBaseIds)) {
-          if (!state.originalUriBaseIds[k]) {
-            state.originalUriBaseIds[k] = structuredClone(v);
+          if (!state.originalUriBaseIds.has(k)) {
+            state.originalUriBaseIds.set(k, structuredClone(v));
           }
         }
       }
@@ -681,6 +734,8 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       }
 
       for (const rawResult of run.results) {
+        // Resolve effective level against the ORIGINAL run BEFORE re-indexing res.ruleIndex
+        const effectiveLevel = resolveEffectiveResultLevel(rawResult, run);
         const res = structuredClone(rawResult);
         const resolvedRuleId =
           res.ruleId ??
@@ -724,7 +779,6 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
           }
         }
 
-        const effectiveLevel = resolveEffectiveResultLevel(res, run);
         const dedupKey = computeResultDedupKey(res, effectiveLevel);
         if (deduplicate && state.seenResults.has(dedupKey)) {
           continue;
@@ -757,8 +811,17 @@ export function mergeSarifLogs(logs: readonly SarifLog[], options?: MergeSarifOp
       columnKind: state.columnKind ?? 'utf16CodeUnits',
     };
     if (artifacts.length > 0) run.artifacts = artifacts;
-    if (Object.keys(state.originalUriBaseIds).length > 0) {
-      run.originalUriBaseIds = state.originalUriBaseIds;
+    if (state.originalUriBaseIds.size > 0) {
+      const baseIdsObj: Record<string, SarifArtifactLocation> = {};
+      for (const [k, v] of state.originalUriBaseIds.entries()) {
+        Object.defineProperty(baseIdsObj, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      run.originalUriBaseIds = baseIdsObj;
     }
     if (state.invocations.length > 0) run.invocations = state.invocations;
     if (state.automationDetails) run.automationDetails = state.automationDetails;
@@ -799,12 +862,41 @@ function getResultMessageText(res: SarifResult): string {
 }
 
 function computeResultDedupKey(res: SarifResult, effectiveLevel?: SarifLevel): string {
-  const loc = res.locations?.[0]?.physicalLocation;
-  const uri = loc?.artifactLocation?.uri ?? '';
-  const line = loc?.region?.startLine ?? 0;
-  const col = loc?.region?.startColumn ?? 0;
+  const firstLoc = res.locations?.[0];
+  const phys = firstLoc?.physicalLocation as
+    | (NonNullable<typeof firstLoc>['physicalLocation'] & {
+        address?: { absoluteAddress?: number; relativeAddress?: number; fullyQualifiedName?: string };
+      })
+    | undefined;
+  const uri = phys?.artifactLocation?.uri ?? '';
+  const line = phys?.region?.startLine ?? 0;
+  const col = phys?.region?.startColumn ?? 0;
+  const byteOff = phys?.region?.byteOffset ?? -1;
+  const charOff = phys?.region?.charOffset ?? -1;
+  const addrKey = phys?.address
+    ? `${phys.address.absoluteAddress ?? ''}:${phys.address.relativeAddress ?? ''}:${phys.address.fullyQualifiedName ?? ''}`
+    : '';
+  const logicalKey = firstLoc?.logicalLocations
+    ? firstLoc.logicalLocations.map((l) => `${l.fullyQualifiedName ?? l.name ?? ''}:${l.kind ?? ''}`).join(',')
+    : '';
   const hash = res.partialFingerprints?.['primaryLocationLineHash'] ?? '';
-  return `${res.ruleId ?? res.ruleIndex ?? ''}|${effectiveLevel ?? res.level ?? 'warning'}|${uri}|${line}|${col}|${hash}|${getResultMessageText(res)}`;
+  const suppressedFlag = isActivelySuppressed(res) ? 'suppressed' : 'active';
+  const kind = res.kind ?? 'fail';
+  return JSON.stringify([
+    res.ruleId ?? res.ruleIndex ?? '',
+    effectiveLevel ?? res.level ?? 'warning',
+    kind,
+    suppressedFlag,
+    uri,
+    line,
+    col,
+    byteOff,
+    charOff,
+    addrKey,
+    logicalKey,
+    hash,
+    getResultMessageText(res),
+  ]);
 }
 
 /**
@@ -817,7 +909,7 @@ export function sarifToGitHubAnnotations(log: SarifLog): string[] {
     const toolName = run.tool.driver.name;
     const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     for (const res of run.results) {
-      if (res.suppressions && res.suppressions.length > 0) continue;
+      if (isActivelySuppressed(res)) continue;
       const effectiveLevel = resolveEffectiveResultLevel(res, run, rulesById);
       if (effectiveLevel === 'none' || res.kind === 'pass' || res.kind === 'notApplicable') continue;
 

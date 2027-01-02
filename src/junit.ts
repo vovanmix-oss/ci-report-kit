@@ -40,7 +40,7 @@ export class JUnitBuilder {
       if (tc.failures && tc.failures.length > 0) failures++;
       if (tc.errors && tc.errors.length > 0) errors++;
       if (tc.skipped) skipped++;
-      if (typeof tc.time === 'number' && Number.isFinite(tc.time)) {
+      if (typeof tc.time === 'number' && Number.isFinite(tc.time) && tc.time >= 0) {
         computedTime += tc.time;
       }
     }
@@ -51,7 +51,10 @@ export class JUnitBuilder {
       failures,
       errors,
       skipped,
-      time: input.time ?? Number(computedTime.toFixed(6)),
+      time:
+        input.time !== undefined && Number.isFinite(input.time) && input.time >= 0
+          ? input.time
+          : Number(computedTime.toFixed(6)),
       ...(input.timestamp ? { timestamp: input.timestamp } : {}),
       ...(input.hostname ? { hostname: input.hostname } : {}),
       ...(input.file ? { file: input.file } : {}),
@@ -98,10 +101,10 @@ export function serializeJUnit(report: JUnitTestSuites): string {
   const lines: string[] = ['<?xml version="1.0" encoding="UTF-8"?>'];
   const rootAttrs: string[] = [];
   if (report.name) rootAttrs.push(`name="${escapeXmlAttr(report.name)}"`);
-  rootAttrs.push(`tests="${report.tests}"`);
-  rootAttrs.push(`failures="${report.failures}"`);
-  rootAttrs.push(`errors="${report.errors}"`);
-  rootAttrs.push(`skipped="${report.skipped}"`);
+  rootAttrs.push(`tests="${formatNonNegInt(report.tests)}"`);
+  rootAttrs.push(`failures="${formatNonNegInt(report.failures)}"`);
+  rootAttrs.push(`errors="${formatNonNegInt(report.errors)}"`);
+  rootAttrs.push(`skipped="${formatNonNegInt(report.skipped)}"`);
   if (report.time !== undefined) rootAttrs.push(`time="${formatSeconds(report.time)}"`);
 
   lines.push(`<testsuites ${rootAttrs.join(' ')}>`);
@@ -109,10 +112,10 @@ export function serializeJUnit(report: JUnitTestSuites): string {
   for (const suite of report.suites) {
     const suiteAttrs: string[] = [
       `name="${escapeXmlAttr(suite.name)}"`,
-      `tests="${suite.tests}"`,
-      `failures="${suite.failures}"`,
-      `errors="${suite.errors}"`,
-      `skipped="${suite.skipped}"`,
+      `tests="${formatNonNegInt(suite.tests)}"`,
+      `failures="${formatNonNegInt(suite.failures)}"`,
+      `errors="${formatNonNegInt(suite.errors)}"`,
+      `skipped="${formatNonNegInt(suite.skipped)}"`,
     ];
     if (suite.time !== undefined) suiteAttrs.push(`time="${formatSeconds(suite.time)}"`);
     if (suite.timestamp) suiteAttrs.push(`timestamp="${escapeXmlAttr(suite.timestamp)}"`);
@@ -134,8 +137,12 @@ export function serializeJUnit(report: JUnitTestSuites): string {
       if (tc.classname) tcAttrs.push(`classname="${escapeXmlAttr(tc.classname)}"`);
       if (tc.time !== undefined) tcAttrs.push(`time="${formatSeconds(tc.time)}"`);
       if (tc.file) tcAttrs.push(`file="${escapeXmlAttr(tc.file)}"`);
-      if (tc.line !== undefined) tcAttrs.push(`line="${tc.line}"`);
-      if (tc.assertions !== undefined) tcAttrs.push(`assertions="${tc.assertions}"`);
+      if (tc.line !== undefined && Number.isFinite(tc.line)) {
+        tcAttrs.push(`line="${Math.trunc(tc.line)}"`);
+      }
+      if (tc.assertions !== undefined && Number.isFinite(tc.assertions)) {
+        tcAttrs.push(`assertions="${Math.max(0, Math.trunc(tc.assertions))}"`);
+      }
 
       const hasChildren =
         Boolean(tc.skipped) ||
@@ -203,28 +210,52 @@ function formatSeconds(sec: number): string {
   return Number(sec.toFixed(6)).toString();
 }
 
+function formatNonNegInt(val: number): string {
+  if (!Number.isFinite(val) || val < 0) return '0';
+  return String(Math.trunc(val));
+}
+
+interface InheritedSuiteContext {
+  properties: JUnitProperty[];
+  systemOutParts: string[];
+  systemErrParts: string[];
+  file?: string;
+  hostname?: string;
+  timestamp?: string;
+}
+
+interface CollectedSuiteEntry {
+  node: XmlNode;
+  inherited: InheritedSuiteContext;
+}
+
 /**
  * Parses JUnit XML dialects from Jenkins, Vitest, Jest, Pytest, Maven Surefire, Go, and GitLab CI.
  * Supports `<testsuites>`, single `<testsuite>`, nested `<testsuite>`, and XML namespace prefixes.
  */
 export function parseJUnit(xml: string): JUnitTestSuites {
   const root = parseXmlDocument(xml);
-  const suiteNodes: XmlNode[] = [];
+  const suiteEntries: CollectedSuiteEntry[] = [];
   const rootTag = localTag(root.tag);
+  const emptyInherited: InheritedSuiteContext = {
+    properties: [],
+    systemOutParts: [],
+    systemErrParts: [],
+  };
 
   if (rootTag === 'testsuites') {
     for (const child of root.children) {
       if (localTag(child.tag) === 'testsuite') {
-        collectSuites(child, suiteNodes);
+        collectSuites(child, emptyInherited, suiteEntries);
       }
     }
   } else if (rootTag === 'testsuite') {
-    collectSuites(root, suiteNodes);
+    collectSuites(root, emptyInherited, suiteEntries);
   } else {
     throw new Error(`Unsupported JUnit root element <${root.tag}>; expected <testsuites> or <testsuite>`);
   }
 
-  const suites = suiteNodes.map(parseSuiteNode);
+  const suites = suiteEntries.map(({ node, inherited }) => parseSuiteNode(node, inherited));
 
   let totalTests = 0;
   let totalFailures = 0;
@@ -244,35 +275,27 @@ export function parseJUnit(xml: string): JUnitTestSuites {
     }
   }
 
-  const rootTime = parseOptFloat(root.attributes['time']);
+  const rootTime = parseOptNonNegativeFloat(root.attributes['time']);
 
   return {
     ...(rootTag === 'testsuites' && root.attributes['name'] ? { name: root.attributes['name'] } : {}),
-    tests: suites.length > 0 ? totalTests : (parseOptInt(root.attributes['tests']) ?? 0),
-    failures: suites.length > 0 ? totalFailures : (parseOptInt(root.attributes['failures']) ?? 0),
-    errors: suites.length > 0 ? totalErrors : (parseOptInt(root.attributes['errors']) ?? 0),
-    skipped: suites.length > 0 ? totalSkipped : (parseOptInt(root.attributes['skipped']) ?? 0),
+    tests: suites.length > 0 ? totalTests : (parseOptNonNegativeInt(root.attributes['tests']) ?? 0),
+    failures: suites.length > 0 ? totalFailures : (parseOptNonNegativeInt(root.attributes['failures']) ?? 0),
+    errors: suites.length > 0 ? totalErrors : (parseOptNonNegativeInt(root.attributes['errors']) ?? 0),
+    skipped: suites.length > 0 ? totalSkipped : (parseOptNonNegativeInt(root.attributes['skipped']) ?? 0),
     ...(rootTime !== undefined ? { time: rootTime } : hasAnyTime ? { time: Number(totalTime.toFixed(6)) } : {}),
     suites,
   };
 }
 
-function collectSuites(node: XmlNode, acc: XmlNode[]): void {
-  const hasDirectCases = node.children.some((c) => localTag(c.tag) === 'testcase');
-  const nestedSuites = node.children.filter((c) => localTag(c.tag) === 'testsuite');
-  if (hasDirectCases || nestedSuites.length === 0) {
-    acc.push(node);
-  }
-  for (const nested of nestedSuites) {
-    collectSuites(nested, acc);
-  }
-}
-
-function parseSuiteNode(node: XmlNode): JUnitTestSuite {
+function extractDirectSuiteMeta(node: XmlNode): {
+  properties: JUnitProperty[];
+  systemOutParts: string[];
+  systemErrParts: string[];
+} {
   const properties: JUnitProperty[] = [];
-  const testcases: JUnitTestCase[] = [];
-  let systemOut: string | undefined;
-  let systemErr: string | undefined;
+  const systemOutParts: string[] = [];
+  const systemErrParts: string[] = [];
 
   for (const child of node.children) {
     const cTag = localTag(child.tag);
@@ -285,12 +308,63 @@ function parseSuiteNode(node: XmlNode): JUnitTestSuite {
           });
         }
       }
-    } else if (cTag === 'testcase') {
-      testcases.push(parseTestCaseNode(child));
     } else if (cTag === 'system-out') {
-      systemOut = child.text;
+      systemOutParts.push(child.text);
     } else if (cTag === 'system-err') {
-      systemErr = child.text;
+      systemErrParts.push(child.text);
+    }
+  }
+  return { properties, systemOutParts, systemErrParts };
+}
+
+function collectSuites(node: XmlNode, inherited: InheritedSuiteContext, acc: CollectedSuiteEntry[]): void {
+  const hasDirectCases = node.children.some((c) => localTag(c.tag) === 'testcase');
+  const nestedSuites = node.children.filter((c) => localTag(c.tag) === 'testsuite');
+
+  if (hasDirectCases || nestedSuites.length === 0) {
+    acc.push({ node, inherited });
+    for (const nested of nestedSuites) {
+      collectSuites(
+        nested,
+        {
+          properties: [],
+          systemOutParts: [],
+          systemErrParts: [],
+          file: node.attributes['file'] ?? inherited.file,
+          hostname: node.attributes['hostname'] ?? inherited.hostname,
+          timestamp: node.attributes['timestamp'] ?? inherited.timestamp,
+        },
+        acc,
+      );
+    }
+    return;
+  }
+
+  // Wrapper <testsuite> with no direct <testcase> elements: propagate its metadata to nested suites
+  const ownMeta = extractDirectSuiteMeta(node);
+  const nextInherited: InheritedSuiteContext = {
+    properties: [...inherited.properties, ...ownMeta.properties],
+    systemOutParts: [...inherited.systemOutParts, ...ownMeta.systemOutParts],
+    systemErrParts: [...inherited.systemErrParts, ...ownMeta.systemErrParts],
+    file: node.attributes['file'] ?? inherited.file,
+    hostname: node.attributes['hostname'] ?? inherited.hostname,
+    timestamp: node.attributes['timestamp'] ?? inherited.timestamp,
+  };
+  for (const nested of nestedSuites) {
+    collectSuites(nested, nextInherited, acc);
+  }
+}
+
+function parseSuiteNode(node: XmlNode, inherited: InheritedSuiteContext): JUnitTestSuite {
+  const ownMeta = extractDirectSuiteMeta(node);
+  const properties = [...inherited.properties, ...ownMeta.properties];
+  const systemOutParts = [...inherited.systemOutParts, ...ownMeta.systemOutParts];
+  const systemErrParts = [...inherited.systemErrParts, ...ownMeta.systemErrParts];
+  const testcases: JUnitTestCase[] = [];
+
+  for (const child of node.children) {
+    if (localTag(child.tag) === 'testcase') {
+      testcases.push(parseTestCaseNode(child));
     }
   }
 
@@ -310,26 +384,29 @@ function parseSuiteNode(node: XmlNode): JUnitTestSuite {
     }
   }
 
-  const suiteTime = parseOptFloat(node.attributes['time']);
-  const disabledCount = parseOptInt(node.attributes['disabled']) ?? 0;
+  const suiteTime = parseOptNonNegativeFloat(node.attributes['time']);
+  const disabledCount = parseOptNonNegativeInt(node.attributes['disabled']) ?? 0;
+  const timestamp = node.attributes['timestamp'] || inherited.timestamp;
+  const hostname = node.attributes['hostname'] || inherited.hostname;
+  const file = node.attributes['file'] || inherited.file;
 
   return {
     name: node.attributes['name'] ?? 'default',
-    tests: testcases.length > 0 ? testcases.length : (parseOptInt(node.attributes['tests']) ?? 0),
-    failures: testcases.length > 0 ? computedFailures : (parseOptInt(node.attributes['failures']) ?? 0),
-    errors: testcases.length > 0 ? computedErrors : (parseOptInt(node.attributes['errors']) ?? 0),
+    tests: testcases.length > 0 ? testcases.length : (parseOptNonNegativeInt(node.attributes['tests']) ?? 0),
+    failures: testcases.length > 0 ? computedFailures : (parseOptNonNegativeInt(node.attributes['failures']) ?? 0),
+    errors: testcases.length > 0 ? computedErrors : (parseOptNonNegativeInt(node.attributes['errors']) ?? 0),
     skipped:
       testcases.length > 0
         ? computedSkipped
-        : (parseOptInt(node.attributes['skipped']) ?? 0) + disabledCount,
+        : (parseOptNonNegativeInt(node.attributes['skipped']) ?? 0) + disabledCount,
     ...(suiteTime !== undefined ? { time: suiteTime } : hasCaseTime ? { time: Number(computedTime.toFixed(6)) } : {}),
-    ...(node.attributes['timestamp'] ? { timestamp: node.attributes['timestamp'] } : {}),
-    ...(node.attributes['hostname'] ? { hostname: node.attributes['hostname'] } : {}),
-    ...(node.attributes['file'] ? { file: node.attributes['file'] } : {}),
+    ...(timestamp ? { timestamp } : {}),
+    ...(hostname ? { hostname } : {}),
+    ...(file ? { file } : {}),
     ...(properties.length > 0 ? { properties } : {}),
     testcases,
-    ...(systemOut !== undefined ? { systemOut } : {}),
-    ...(systemErr !== undefined ? { systemErr } : {}),
+    ...(systemOutParts.length > 0 ? { systemOut: systemOutParts.join('\n') } : {}),
+    ...(systemErrParts.length > 0 ? { systemErr: systemErrParts.join('\n') } : {}),
   };
 }
 
@@ -337,35 +414,37 @@ function parseTestCaseNode(node: XmlNode): JUnitTestCase {
   const failures: JUnitFailure[] = [];
   const errors: JUnitFailure[] = [];
   let skipped: JUnitTestCase['skipped'];
-  let systemOut: string | undefined;
-  let systemErr: string | undefined;
+  const systemOutParts: string[] = [];
+  const systemErrParts: string[] = [];
 
   for (const child of node.children) {
     const cTag = localTag(child.tag);
     if (cTag === 'failure') {
+      const attrMsg = child.attributes['message']?.trim() ? child.attributes['message'] : undefined;
       failures.push({
-        message: child.attributes['message'] ?? (child.text.trim().split('\n')[0] || 'Test failed'),
+        message: attrMsg ?? (child.text.trim().split('\n')[0] || 'Test failed'),
         ...(child.attributes['type'] ? { type: child.attributes['type'] } : {}),
         ...(child.text.length > 0 ? { details: child.text } : {}),
       });
     } else if (cTag === 'error') {
+      const attrMsg = child.attributes['message']?.trim() ? child.attributes['message'] : undefined;
       errors.push({
-        message: child.attributes['message'] ?? (child.text.trim().split('\n')[0] || 'Test error'),
+        message: attrMsg ?? (child.text.trim().split('\n')[0] || 'Test error'),
         ...(child.attributes['type'] ? { type: child.attributes['type'] } : {}),
         ...(child.text.length > 0 ? { details: child.text } : {}),
       });
     } else if (cTag === 'skipped') {
       skipped = child.attributes['message'] ? { message: child.attributes['message'] } : true;
     } else if (cTag === 'system-out') {
-      systemOut = child.text;
+      systemOutParts.push(child.text);
     } else if (cTag === 'system-err') {
-      systemErr = child.text;
+      systemErrParts.push(child.text);
     }
   }
 
-  const time = parseOptFloat(node.attributes['time']);
+  const time = parseOptNonNegativeFloat(node.attributes['time']);
   const line = parseOptInt(node.attributes['line']);
-  const assertions = parseOptInt(node.attributes['assertions']);
+  const assertions = parseOptNonNegativeInt(node.attributes['assertions']);
 
   return {
     name: node.attributes['name'] ?? 'unnamed',
@@ -377,8 +456,8 @@ function parseTestCaseNode(node: XmlNode): JUnitTestCase {
     ...(skipped !== undefined ? { skipped } : {}),
     ...(failures.length > 0 ? { failures } : {}),
     ...(errors.length > 0 ? { errors } : {}),
-    ...(systemOut !== undefined ? { systemOut } : {}),
-    ...(systemErr !== undefined ? { systemErr } : {}),
+    ...(systemOutParts.length > 0 ? { systemOut: systemOutParts.join('\n') } : {}),
+    ...(systemErrParts.length > 0 ? { systemErr: systemErrParts.join('\n') } : {}),
   };
 }
 
@@ -413,13 +492,22 @@ export function mergeJUnitReports(reports: readonly JUnitTestSuites[], name?: st
 }
 
 function parseOptInt(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) ? n : undefined;
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return undefined;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(n) ? n : undefined;
 }
 
-function parseOptFloat(raw: string | undefined): number | undefined {
-  if (raw === undefined || raw.trim() === '') return undefined;
-  const n = Number.parseFloat(raw);
-  return Number.isFinite(n) ? n : undefined;
+function parseOptNonNegativeInt(raw: string | undefined): number | undefined {
+  const n = parseOptInt(raw);
+  return n !== undefined && n >= 0 ? n : undefined;
+}
+
+function parseOptNonNegativeFloat(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) return undefined;
+  const n = Number.parseFloat(trimmed);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }

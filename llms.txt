@@ -1,21 +1,22 @@
 # ci-report-kit
 
-Zero-dependency OASIS SARIF 2.1.0 and JUnit XML 1.0 builder, validator, multi-shard merger, bidirectional converter, deterministic line fingerprinter, and GitHub Actions annotator.
+Zero-dependency OASIS SARIF 2.1.0 and JUnit XML 1.0 builder, validator, multi-shard merger, bidirectional converter, deterministic line fingerprinter, and GitHub Actions annotator (dual ESM + CommonJS, Web-Standards core).
 
 ## Install
 - `npm install -D ci-report-kit`
 
 ## Programmatic API (`ci-report-kit`, `ci-report-kit/node`)
-- `SarifBuilder`, `validateSarifLog(input)`, `mergeSarifLogs(logs)`, `sarifToGitHubAnnotations(log)`
-- `JUnitBuilder`, `parseJUnit(xml)`, `serializeJUnit(report)`, `mergeJUnitReports(reports)`
+- `SarifBuilder`, `validateSarifLog(input)`, `mergeSarifLogs(logs, options?)`, `sarifToGitHubAnnotations(log)`, `isActivelySuppressed(result)`, `resolveEffectiveResultLevel(result, run)`
+- `JUnitBuilder`, `parseJUnit(xml)`, `serializeJUnit(report)`, `mergeJUnitReports(reports, name?)`
 - `sarifToJUnit(log, options?)`, `junitToSarif(junit, options?)`
-- `computeLineFingerprint(...)`, `normalizeArtifactUri(...)`
+- `computeLineFingerprint(...)`, `normalizeArtifactUri(path, workspaceRoot?)`, `fnv1a64Hex(str)`, `sha256Hex(str)`
+- `ci-report-kit/node`: `readSarifFile`, `writeSarifFile`, `readJUnitFile`, `writeJUnitFile`
 
 ## CLI (`ci-report-kit`)
-- `ci-report-kit validate <file.sarif|file.xml> [--json]`
-- `ci-report-kit merge-sarif <a.sarif> <b.sarif> [-o out.sarif]`
-- `ci-report-kit merge-junit <a.xml> <b.xml> [-o out.xml]`
+- `ci-report-kit validate <file.sarif|file.xml> [--json]` (always emits structured JSON to stdout when `--json` is passed)
+- `ci-report-kit merge-sarif <a.sarif> <b.sarif> [...] [-o out.sarif]`
+- `ci-report-kit merge-junit <a.xml> <b.xml> [...] [-o out.xml]`
 - `ci-report-kit sarif-to-junit <in.sarif> [-o out.xml] [--fail-on error|warning|note]`
 - `ci-report-kit junit-to-sarif <in.xml> [-o out.sarif] [--tool name]`
 - `ci-report-kit annotate <in.sarif>`
-- Exit codes: `0` valid/success, `1` validation failure, `2` usage/IO/parse error.
+- Exit codes: `0` valid/success, `1` SARIF schema validation failure, `2` usage/IO/parse error.

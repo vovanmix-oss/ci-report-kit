@@ -1,5 +1,5 @@
 import { JUnitBuilder } from './junit.js';
-import { resolveEffectiveResultLevel, SarifBuilder } from './sarif.js';
+import { isActivelySuppressed, resolveEffectiveResultLevel, SarifBuilder } from './sarif.js';
 import type { JUnitTestCase, JUnitTestSuites, SarifLevel, SarifLog } from './types.js';
 
 export interface SarifToJUnitOptions {
@@ -47,7 +47,7 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ''}${col ? `:${col}` : ''}` : 'global';
       const level: SarifLevel = resolveEffectiveResultLevel(res, run, rulesById);
-      const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
+      const isSuppressed = isActivelySuppressed(res);
 
       if (isSuppressed) {
         cases.push({
@@ -62,11 +62,12 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
 
       const shouldFail = LEVEL_RANK[level] >= thresholdRank && res.kind !== 'pass' && res.kind !== 'notApplicable';
       if (shouldFail) {
+        const msgText = res.message?.text ?? (res.message as { id?: string } | undefined)?.id ?? '';
         const detailsLines = [
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message?.text ?? (res.message as { id?: string } | undefined)?.id ?? ''}`,
+          `Message: ${msgText}`,
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -78,7 +79,7 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
           ...(line !== undefined ? { line } : {}),
           failures: [
             {
-              message: res.message?.text ?? (res.message as { id?: string } | undefined)?.id ?? '',
+              message: msgText,
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join('\n'),
             },
@@ -114,7 +115,8 @@ export function sarifToJUnit(log: SarifLog, options?: SarifToJUnitOptions): JUni
   return builder.build();
 }
 
-const STACK_LOCATION_RE = /(?:at\s+.*?\(|@|(?<![A-Za-z0-9_./\\:-]))((?:[A-Za-z]:[\\/])?[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?/;
+const STACK_LOCATION_RE =
+  /(?:at\s+.*?\(|@|(?<![A-Za-z0-9_./\\:-]))((?:[A-Za-z]:[\\/])?[A-Za-z0-9_./\\-]+\.[A-Za-z0-9]+):(\d+)(?::(\d+))?/;
 
 /**
  * Converts a JUnit test report into a valid OASIS SARIF 2.1.0 log, extracting
@@ -180,9 +182,11 @@ export function junitToSarif(
 }
 
 function sanitizeRuleId(raw: string): string {
-  return raw
-    .trim()
-    .replace(/\s+/g, '_')
-    .replace(/[^A-Za-z0-9_.:/-]/g, '')
-    .slice(0, 160) || 'junit.failure';
+  return (
+    raw
+      .trim()
+      .replace(/\s+/g, '_')
+      .replace(/[^A-Za-z0-9_.:/-]/g, '')
+      .slice(0, 160) || 'junit.failure'
+  );
 }

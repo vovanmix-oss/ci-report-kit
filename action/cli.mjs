@@ -65,7 +65,7 @@ function decodeXmlEntities(input) {
 }
 var MAX_XML_DEPTH = 128;
 function parseXmlDocument(xml) {
-  const src = xml.trim();
+  const src = xml.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
   if (!src) {
     throw new Error("XML input is empty");
   }
@@ -78,7 +78,7 @@ function parseXmlDocument(xml) {
     if (lt === -1) {
       const trailing = src.slice(pos);
       if (stack.length > 0) {
-        stack[stack.length - 1].text += decodeXmlEntities(trailing);
+        stack[stack.length - 1].text += stripInvalidXml10Chars(decodeXmlEntities(trailing));
       } else if (trailing.trim().length > 0) {
         throw new Error("Unexpected text outside XML root element");
       }
@@ -87,7 +87,7 @@ function parseXmlDocument(xml) {
     if (lt > pos) {
       const chunk = src.slice(pos, lt);
       if (stack.length > 0) {
-        stack[stack.length - 1].text += decodeXmlEntities(chunk);
+        stack[stack.length - 1].text += stripInvalidXml10Chars(decodeXmlEntities(chunk));
       } else if (chunk.trim().length > 0) {
         throw new Error("Unexpected text outside XML root element");
       }
@@ -108,7 +108,7 @@ function parseXmlDocument(xml) {
       if (stack.length === 0) {
         throw new Error("CDATA section outside root element");
       }
-      stack[stack.length - 1].text += src.slice(lt + 9, endCdata);
+      stack[stack.length - 1].text += stripInvalidXml10Chars(src.slice(lt + 9, endCdata));
       pos = endCdata + 3;
       continue;
     }
@@ -121,6 +121,9 @@ function parseXmlDocument(xml) {
       continue;
     }
     if (src.startsWith("<!", lt)) {
+      if (stack.length > 0 || root !== null) {
+        throw new Error("XML declaration or DOCTYPE is not allowed inside or after the root element");
+      }
       let depth = 1;
       let cursor2 = lt + 2;
       let inQuote = null;
@@ -177,29 +180,38 @@ function parseXmlDocument(xml) {
       cursor++;
     }
     const tagName = src.slice(lt + 1, cursor);
-    if (!tagName) {
+    if (!tagName || /["'<=/]/.test(tagName)) {
       throw new Error(`Malformed XML tag at offset ${lt}`);
     }
     const attributes = /* @__PURE__ */ Object.create(null);
     let selfClosing = false;
+    let closedTagHeader = false;
+    let attrCount = 0;
     while (cursor < len) {
+      const wsStart = cursor;
       while (cursor < len && /\s/.test(src[cursor])) cursor++;
+      const sawWhitespace = cursor > wsStart;
       if (cursor >= len) {
         throw new Error(`Unterminated XML opening tag <${tagName}>`);
       }
       if (src[cursor] === ">") {
+        closedTagHeader = true;
         cursor++;
         break;
       }
       if (src.startsWith("/>", cursor)) {
         selfClosing = true;
+        closedTagHeader = true;
         cursor += 2;
         break;
+      }
+      if (attrCount > 0 && !sawWhitespace) {
+        throw new Error(`Missing whitespace between attributes in <${tagName}> at offset ${cursor}`);
       }
       const attrStart = cursor;
       while (cursor < len && !/[\s=/>]/.test(src[cursor])) cursor++;
       const attrName = src.slice(attrStart, cursor);
-      if (!attrName) {
+      if (!attrName || /["'<]/.test(attrName)) {
         throw new Error(`Malformed attribute in <${tagName}> at offset ${cursor}`);
       }
       while (cursor < len && /\s/.test(src[cursor])) cursor++;
@@ -218,8 +230,19 @@ function parseXmlDocument(xml) {
       if (valEnd === -1) {
         throw new Error(`Unterminated attribute "${attrName}" in <${tagName}>`);
       }
-      attributes[attrName] = decodeXmlEntities(src.slice(valStart, valEnd));
+      const rawVal = src.slice(valStart, valEnd);
+      if (rawVal.includes("<")) {
+        throw new Error(`Unescaped "<" in attribute "${attrName}" of <${tagName}>`);
+      }
+      if (attrName in attributes) {
+        throw new Error(`Duplicate attribute "${attrName}" in <${tagName}>`);
+      }
+      attributes[attrName] = stripInvalidXml10Chars(decodeXmlEntities(rawVal));
+      attrCount++;
       cursor = valEnd + 1;
+    }
+    if (!closedTagHeader) {
+      throw new Error(`Unterminated XML opening tag <${tagName}>`);
     }
     const node = {
       tag: tagName,
@@ -272,7 +295,7 @@ var JUnitBuilder = class {
       if (tc.failures && tc.failures.length > 0) failures++;
       if (tc.errors && tc.errors.length > 0) errors++;
       if (tc.skipped) skipped++;
-      if (typeof tc.time === "number" && Number.isFinite(tc.time)) {
+      if (typeof tc.time === "number" && Number.isFinite(tc.time) && tc.time >= 0) {
         computedTime += tc.time;
       }
     }
@@ -282,7 +305,7 @@ var JUnitBuilder = class {
       failures,
       errors,
       skipped,
-      time: input.time ?? Number(computedTime.toFixed(6)),
+      time: input.time !== void 0 && Number.isFinite(input.time) && input.time >= 0 ? input.time : Number(computedTime.toFixed(6)),
       ...input.timestamp ? { timestamp: input.timestamp } : {},
       ...input.hostname ? { hostname: input.hostname } : {},
       ...input.file ? { file: input.file } : {},
@@ -324,19 +347,19 @@ function serializeJUnit(report) {
   const lines = ['<?xml version="1.0" encoding="UTF-8"?>'];
   const rootAttrs = [];
   if (report.name) rootAttrs.push(`name="${escapeXmlAttr(report.name)}"`);
-  rootAttrs.push(`tests="${report.tests}"`);
-  rootAttrs.push(`failures="${report.failures}"`);
-  rootAttrs.push(`errors="${report.errors}"`);
-  rootAttrs.push(`skipped="${report.skipped}"`);
+  rootAttrs.push(`tests="${formatNonNegInt(report.tests)}"`);
+  rootAttrs.push(`failures="${formatNonNegInt(report.failures)}"`);
+  rootAttrs.push(`errors="${formatNonNegInt(report.errors)}"`);
+  rootAttrs.push(`skipped="${formatNonNegInt(report.skipped)}"`);
   if (report.time !== void 0) rootAttrs.push(`time="${formatSeconds(report.time)}"`);
   lines.push(`<testsuites ${rootAttrs.join(" ")}>`);
   for (const suite of report.suites) {
     const suiteAttrs = [
       `name="${escapeXmlAttr(suite.name)}"`,
-      `tests="${suite.tests}"`,
-      `failures="${suite.failures}"`,
-      `errors="${suite.errors}"`,
-      `skipped="${suite.skipped}"`
+      `tests="${formatNonNegInt(suite.tests)}"`,
+      `failures="${formatNonNegInt(suite.failures)}"`,
+      `errors="${formatNonNegInt(suite.errors)}"`,
+      `skipped="${formatNonNegInt(suite.skipped)}"`
     ];
     if (suite.time !== void 0) suiteAttrs.push(`time="${formatSeconds(suite.time)}"`);
     if (suite.timestamp) suiteAttrs.push(`timestamp="${escapeXmlAttr(suite.timestamp)}"`);
@@ -355,8 +378,12 @@ function serializeJUnit(report) {
       if (tc.classname) tcAttrs.push(`classname="${escapeXmlAttr(tc.classname)}"`);
       if (tc.time !== void 0) tcAttrs.push(`time="${formatSeconds(tc.time)}"`);
       if (tc.file) tcAttrs.push(`file="${escapeXmlAttr(tc.file)}"`);
-      if (tc.line !== void 0) tcAttrs.push(`line="${tc.line}"`);
-      if (tc.assertions !== void 0) tcAttrs.push(`assertions="${tc.assertions}"`);
+      if (tc.line !== void 0 && Number.isFinite(tc.line)) {
+        tcAttrs.push(`line="${Math.trunc(tc.line)}"`);
+      }
+      if (tc.assertions !== void 0 && Number.isFinite(tc.assertions)) {
+        tcAttrs.push(`assertions="${Math.max(0, Math.trunc(tc.assertions))}"`);
+      }
       const hasChildren = Boolean(tc.skipped) || tc.failures !== void 0 && tc.failures.length > 0 || tc.errors !== void 0 && tc.errors.length > 0 || tc.systemOut !== void 0 || tc.systemErr !== void 0;
       if (!hasChildren) {
         lines.push(`    <testcase ${tcAttrs.join(" ")}/>`);
@@ -407,22 +434,31 @@ function formatSeconds(sec) {
   if (!Number.isFinite(sec) || sec < 0) return "0";
   return Number(sec.toFixed(6)).toString();
 }
+function formatNonNegInt(val) {
+  if (!Number.isFinite(val) || val < 0) return "0";
+  return String(Math.trunc(val));
+}
 function parseJUnit(xml) {
   const root = parseXmlDocument(xml);
-  const suiteNodes = [];
+  const suiteEntries = [];
   const rootTag = localTag(root.tag);
+  const emptyInherited = {
+    properties: [],
+    systemOutParts: [],
+    systemErrParts: []
+  };
   if (rootTag === "testsuites") {
     for (const child of root.children) {
       if (localTag(child.tag) === "testsuite") {
-        collectSuites(child, suiteNodes);
+        collectSuites(child, emptyInherited, suiteEntries);
       }
     }
   } else if (rootTag === "testsuite") {
-    collectSuites(root, suiteNodes);
+    collectSuites(root, emptyInherited, suiteEntries);
   } else {
     throw new Error(`Unsupported JUnit root element <${root.tag}>; expected <testsuites> or <testsuite>`);
   }
-  const suites = suiteNodes.map(parseSuiteNode);
+  const suites = suiteEntries.map(({ node, inherited }) => parseSuiteNode(node, inherited));
   let totalTests = 0;
   let totalFailures = 0;
   let totalErrors = 0;
@@ -439,32 +475,21 @@ function parseJUnit(xml) {
       hasAnyTime = true;
     }
   }
-  const rootTime = parseOptFloat(root.attributes["time"]);
+  const rootTime = parseOptNonNegativeFloat(root.attributes["time"]);
   return {
     ...rootTag === "testsuites" && root.attributes["name"] ? { name: root.attributes["name"] } : {},
-    tests: suites.length > 0 ? totalTests : parseOptInt(root.attributes["tests"]) ?? 0,
-    failures: suites.length > 0 ? totalFailures : parseOptInt(root.attributes["failures"]) ?? 0,
-    errors: suites.length > 0 ? totalErrors : parseOptInt(root.attributes["errors"]) ?? 0,
-    skipped: suites.length > 0 ? totalSkipped : parseOptInt(root.attributes["skipped"]) ?? 0,
+    tests: suites.length > 0 ? totalTests : parseOptNonNegativeInt(root.attributes["tests"]) ?? 0,
+    failures: suites.length > 0 ? totalFailures : parseOptNonNegativeInt(root.attributes["failures"]) ?? 0,
+    errors: suites.length > 0 ? totalErrors : parseOptNonNegativeInt(root.attributes["errors"]) ?? 0,
+    skipped: suites.length > 0 ? totalSkipped : parseOptNonNegativeInt(root.attributes["skipped"]) ?? 0,
     ...rootTime !== void 0 ? { time: rootTime } : hasAnyTime ? { time: Number(totalTime.toFixed(6)) } : {},
     suites
   };
 }
-function collectSuites(node, acc) {
-  const hasDirectCases = node.children.some((c) => localTag(c.tag) === "testcase");
-  const nestedSuites = node.children.filter((c) => localTag(c.tag) === "testsuite");
-  if (hasDirectCases || nestedSuites.length === 0) {
-    acc.push(node);
-  }
-  for (const nested of nestedSuites) {
-    collectSuites(nested, acc);
-  }
-}
-function parseSuiteNode(node) {
+function extractDirectSuiteMeta(node) {
   const properties = [];
-  const testcases = [];
-  let systemOut;
-  let systemErr;
+  const systemOutParts = [];
+  const systemErrParts = [];
   for (const child of node.children) {
     const cTag = localTag(child.tag);
     if (cTag === "properties") {
@@ -476,12 +501,57 @@ function parseSuiteNode(node) {
           });
         }
       }
-    } else if (cTag === "testcase") {
-      testcases.push(parseTestCaseNode(child));
     } else if (cTag === "system-out") {
-      systemOut = child.text;
+      systemOutParts.push(child.text);
     } else if (cTag === "system-err") {
-      systemErr = child.text;
+      systemErrParts.push(child.text);
+    }
+  }
+  return { properties, systemOutParts, systemErrParts };
+}
+function collectSuites(node, inherited, acc) {
+  const hasDirectCases = node.children.some((c) => localTag(c.tag) === "testcase");
+  const nestedSuites = node.children.filter((c) => localTag(c.tag) === "testsuite");
+  if (hasDirectCases || nestedSuites.length === 0) {
+    acc.push({ node, inherited });
+    for (const nested of nestedSuites) {
+      collectSuites(
+        nested,
+        {
+          properties: [],
+          systemOutParts: [],
+          systemErrParts: [],
+          file: node.attributes["file"] ?? inherited.file,
+          hostname: node.attributes["hostname"] ?? inherited.hostname,
+          timestamp: node.attributes["timestamp"] ?? inherited.timestamp
+        },
+        acc
+      );
+    }
+    return;
+  }
+  const ownMeta = extractDirectSuiteMeta(node);
+  const nextInherited = {
+    properties: [...inherited.properties, ...ownMeta.properties],
+    systemOutParts: [...inherited.systemOutParts, ...ownMeta.systemOutParts],
+    systemErrParts: [...inherited.systemErrParts, ...ownMeta.systemErrParts],
+    file: node.attributes["file"] ?? inherited.file,
+    hostname: node.attributes["hostname"] ?? inherited.hostname,
+    timestamp: node.attributes["timestamp"] ?? inherited.timestamp
+  };
+  for (const nested of nestedSuites) {
+    collectSuites(nested, nextInherited, acc);
+  }
+}
+function parseSuiteNode(node, inherited) {
+  const ownMeta = extractDirectSuiteMeta(node);
+  const properties = [...inherited.properties, ...ownMeta.properties];
+  const systemOutParts = [...inherited.systemOutParts, ...ownMeta.systemOutParts];
+  const systemErrParts = [...inherited.systemErrParts, ...ownMeta.systemErrParts];
+  const testcases = [];
+  for (const child of node.children) {
+    if (localTag(child.tag) === "testcase") {
+      testcases.push(parseTestCaseNode(child));
     }
   }
   let computedFailures = 0;
@@ -498,55 +568,60 @@ function parseSuiteNode(node) {
       hasCaseTime = true;
     }
   }
-  const suiteTime = parseOptFloat(node.attributes["time"]);
-  const disabledCount = parseOptInt(node.attributes["disabled"]) ?? 0;
+  const suiteTime = parseOptNonNegativeFloat(node.attributes["time"]);
+  const disabledCount = parseOptNonNegativeInt(node.attributes["disabled"]) ?? 0;
+  const timestamp = node.attributes["timestamp"] || inherited.timestamp;
+  const hostname = node.attributes["hostname"] || inherited.hostname;
+  const file = node.attributes["file"] || inherited.file;
   return {
     name: node.attributes["name"] ?? "default",
-    tests: testcases.length > 0 ? testcases.length : parseOptInt(node.attributes["tests"]) ?? 0,
-    failures: testcases.length > 0 ? computedFailures : parseOptInt(node.attributes["failures"]) ?? 0,
-    errors: testcases.length > 0 ? computedErrors : parseOptInt(node.attributes["errors"]) ?? 0,
-    skipped: testcases.length > 0 ? computedSkipped : (parseOptInt(node.attributes["skipped"]) ?? 0) + disabledCount,
+    tests: testcases.length > 0 ? testcases.length : parseOptNonNegativeInt(node.attributes["tests"]) ?? 0,
+    failures: testcases.length > 0 ? computedFailures : parseOptNonNegativeInt(node.attributes["failures"]) ?? 0,
+    errors: testcases.length > 0 ? computedErrors : parseOptNonNegativeInt(node.attributes["errors"]) ?? 0,
+    skipped: testcases.length > 0 ? computedSkipped : (parseOptNonNegativeInt(node.attributes["skipped"]) ?? 0) + disabledCount,
     ...suiteTime !== void 0 ? { time: suiteTime } : hasCaseTime ? { time: Number(computedTime.toFixed(6)) } : {},
-    ...node.attributes["timestamp"] ? { timestamp: node.attributes["timestamp"] } : {},
-    ...node.attributes["hostname"] ? { hostname: node.attributes["hostname"] } : {},
-    ...node.attributes["file"] ? { file: node.attributes["file"] } : {},
+    ...timestamp ? { timestamp } : {},
+    ...hostname ? { hostname } : {},
+    ...file ? { file } : {},
     ...properties.length > 0 ? { properties } : {},
     testcases,
-    ...systemOut !== void 0 ? { systemOut } : {},
-    ...systemErr !== void 0 ? { systemErr } : {}
+    ...systemOutParts.length > 0 ? { systemOut: systemOutParts.join("\n") } : {},
+    ...systemErrParts.length > 0 ? { systemErr: systemErrParts.join("\n") } : {}
   };
 }
 function parseTestCaseNode(node) {
   const failures = [];
   const errors = [];
   let skipped;
-  let systemOut;
-  let systemErr;
+  const systemOutParts = [];
+  const systemErrParts = [];
   for (const child of node.children) {
     const cTag = localTag(child.tag);
     if (cTag === "failure") {
+      const attrMsg = child.attributes["message"]?.trim() ? child.attributes["message"] : void 0;
       failures.push({
-        message: child.attributes["message"] ?? (child.text.trim().split("\n")[0] || "Test failed"),
+        message: attrMsg ?? (child.text.trim().split("\n")[0] || "Test failed"),
         ...child.attributes["type"] ? { type: child.attributes["type"] } : {},
         ...child.text.length > 0 ? { details: child.text } : {}
       });
     } else if (cTag === "error") {
+      const attrMsg = child.attributes["message"]?.trim() ? child.attributes["message"] : void 0;
       errors.push({
-        message: child.attributes["message"] ?? (child.text.trim().split("\n")[0] || "Test error"),
+        message: attrMsg ?? (child.text.trim().split("\n")[0] || "Test error"),
         ...child.attributes["type"] ? { type: child.attributes["type"] } : {},
         ...child.text.length > 0 ? { details: child.text } : {}
       });
     } else if (cTag === "skipped") {
       skipped = child.attributes["message"] ? { message: child.attributes["message"] } : true;
     } else if (cTag === "system-out") {
-      systemOut = child.text;
+      systemOutParts.push(child.text);
     } else if (cTag === "system-err") {
-      systemErr = child.text;
+      systemErrParts.push(child.text);
     }
   }
-  const time = parseOptFloat(node.attributes["time"]);
+  const time = parseOptNonNegativeFloat(node.attributes["time"]);
   const line = parseOptInt(node.attributes["line"]);
-  const assertions = parseOptInt(node.attributes["assertions"]);
+  const assertions = parseOptNonNegativeInt(node.attributes["assertions"]);
   return {
     name: node.attributes["name"] ?? "unnamed",
     ...node.attributes["classname"] ? { classname: node.attributes["classname"] } : {},
@@ -557,8 +632,8 @@ function parseTestCaseNode(node) {
     ...skipped !== void 0 ? { skipped } : {},
     ...failures.length > 0 ? { failures } : {},
     ...errors.length > 0 ? { errors } : {},
-    ...systemOut !== void 0 ? { systemOut } : {},
-    ...systemErr !== void 0 ? { systemErr } : {}
+    ...systemOutParts.length > 0 ? { systemOut: systemOutParts.join("\n") } : {},
+    ...systemErrParts.length > 0 ? { systemErr: systemErrParts.join("\n") } : {}
   };
 }
 function mergeJUnitReports(reports, name) {
@@ -589,14 +664,22 @@ function mergeJUnitReports(reports, name) {
   };
 }
 function parseOptInt(raw) {
-  if (raw === void 0 || raw.trim() === "") return void 0;
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) ? n : void 0;
+  if (raw === void 0) return void 0;
+  const trimmed = raw.trim();
+  if (!/^[+-]?\d+$/.test(trimmed)) return void 0;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(n) ? n : void 0;
 }
-function parseOptFloat(raw) {
-  if (raw === void 0 || raw.trim() === "") return void 0;
-  const n = Number.parseFloat(raw);
-  return Number.isFinite(n) ? n : void 0;
+function parseOptNonNegativeInt(raw) {
+  const n = parseOptInt(raw);
+  return n !== void 0 && n >= 0 ? n : void 0;
+}
+function parseOptNonNegativeFloat(raw) {
+  if (raw === void 0) return void 0;
+  const trimmed = raw.trim();
+  if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) return void 0;
+  const n = Number.parseFloat(trimmed);
+  return Number.isFinite(n) && n >= 0 ? n : void 0;
 }
 
 // src/fingerprint.ts
@@ -621,41 +704,66 @@ function computeLineFingerprint(input) {
 }
 function stripFileScheme(raw) {
   let s = raw.trim().replace(/^file:\/\/localhost(?=\/|$)/i, "file://");
-  if (s.startsWith("file:///")) {
+  if (/^file:\/\/\//i.test(s)) {
     s = s.slice("file:///".length);
     if (!/^[A-Za-z]:/.test(s)) {
       s = "/" + s;
     }
-  } else if (s.startsWith("file://")) {
+  } else if (/^file:\/\//i.test(s)) {
     s = s.slice("file://".length);
   }
   return s;
 }
-function normalizeArtifactUri(rawPath, workspaceRoot) {
-  let cleaned = stripFileScheme(rawPath).replace(/\\/g, "/");
-  if (workspaceRoot) {
-    let root = stripFileScheme(workspaceRoot).replace(/\\/g, "/").replace(/\/+$/, "");
-    if (root.length > 0 && cleaned.startsWith(root + "/")) {
-      cleaned = cleaned.slice(root.length + 1);
-    } else if (cleaned === root) {
-      cleaned = ".";
-    }
+function normalizeDriveLetter(pathStr) {
+  return pathStr.replace(/^([A-Za-z]):(?=\/|$)/, (_, drive) => `${drive.toLowerCase()}:`);
+}
+function collapsePosixSegments(pathStr) {
+  let rest = pathStr;
+  let drive = "";
+  const driveMatch = /^([A-Za-z]):(?:\/|$)/.exec(rest);
+  if (driveMatch) {
+    drive = driveMatch[1].toLowerCase();
+    rest = rest.slice(2);
   }
-  cleaned = cleaned.replace(/^[A-Za-z]:\//, "");
-  cleaned = cleaned.replace(/^\/+/, "");
-  const parts = cleaned.split("/");
-  const resolved = [];
-  for (const part of parts) {
+  const isAbsolute = drive.length > 0 || rest.startsWith("/");
+  rest = rest.replace(/^\/+/, "");
+  const segments = [];
+  for (const part of rest.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") {
-      if (resolved.length > 0) {
-        resolved.pop();
-      }
+      if (segments.length > 0) segments.pop();
       continue;
     }
-    resolved.push(encodeUriSegment(part));
+    segments.push(part);
   }
-  return resolved.length > 0 ? resolved.join("/") : "unknown";
+  return { isAbsolute, drive, segments };
+}
+function normalizeArtifactUri(rawPath, workspaceRoot) {
+  const cleanedRaw = normalizeDriveLetter(stripFileScheme(rawPath).replace(/\\/g, "/"));
+  const target = collapsePosixSegments(cleanedRaw);
+  let finalSegments = target.segments;
+  if (workspaceRoot && workspaceRoot.trim().length > 0) {
+    const cleanedRoot = normalizeDriveLetter(stripFileScheme(workspaceRoot).replace(/\\/g, "/").replace(/\/+$/, ""));
+    const root = collapsePosixSegments(cleanedRoot);
+    const anchorMatches = root.isAbsolute ? target.isAbsolute && (root.drive === "" || target.drive === "" || root.drive === target.drive) : !target.isAbsolute;
+    if (anchorMatches && root.segments.length > 0 && target.segments.length >= root.segments.length) {
+      let prefixMatch = true;
+      for (let i = 0; i < root.segments.length; i++) {
+        const rs = root.segments[i];
+        const ts = target.segments[i];
+        const same = root.drive || target.drive ? rs.toLowerCase() === ts.toLowerCase() : rs === ts;
+        if (!same) {
+          prefixMatch = false;
+          break;
+        }
+      }
+      if (prefixMatch) {
+        finalSegments = target.segments.slice(root.segments.length);
+      }
+    }
+  }
+  const encoded = finalSegments.map(encodeUriSegment);
+  return encoded.length > 0 ? encoded.join("/") : "unknown";
 }
 function encodeUriSegment(segment) {
   let raw = segment;
@@ -670,6 +778,11 @@ function encodeUriSegment(segment) {
 var SARIF_SCHEMA_URL = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json";
 var VALID_LEVELS = /* @__PURE__ */ new Set(["error", "warning", "note", "none"]);
 var VALID_KINDS = /* @__PURE__ */ new Set(["notApplicable", "pass", "fail", "review", "open", "informational"]);
+var VALID_COLUMN_KINDS = /* @__PURE__ */ new Set(["utf16CodeUnits", "unicodeCodePoints"]);
+function isActivelySuppressed(res) {
+  if (!res.suppressions || res.suppressions.length === 0) return false;
+  return res.suppressions.some((s) => s.status !== "rejected");
+}
 var SarifBuilder = class {
   opts;
   rulesMap = /* @__PURE__ */ new Map();
@@ -696,6 +809,9 @@ var SarifBuilder = class {
   }
   addArtifact(uri, metadata) {
     const normalized = normalizeArtifactUri(uri, this.opts.workspaceRoot);
+    return this.registerNormalizedArtifact(normalized, metadata);
+  }
+  registerNormalizedArtifact(normalized, metadata) {
     const existing = this.artifactsMap.get(normalized);
     if (existing) {
       if (metadata) {
@@ -737,7 +853,7 @@ var SarifBuilder = class {
     }
     if (input.file) {
       const normalizedUri = normalizeArtifactUri(input.file, this.opts.workspaceRoot);
-      const artifactIndex = this.addArtifact(normalizedUri);
+      const artifactIndex = this.registerNormalizedArtifact(normalizedUri);
       const startLine = input.startLine !== void 0 && Number.isFinite(input.startLine) ? Math.max(1, Math.trunc(input.startLine)) : void 0;
       const startColumn = input.startColumn !== void 0 && Number.isFinite(input.startColumn) ? Math.max(1, Math.trunc(input.startColumn)) : void 0;
       const endLine = input.endLine !== void 0 && Number.isFinite(input.endLine) && startLine !== void 0 ? Math.max(startLine, Math.trunc(input.endLine)) : void 0;
@@ -857,6 +973,12 @@ function validateSarifLog(input) {
       errors.push({ instancePath: runPath, message: "Run entry must be an object" });
       return;
     }
+    if (run["columnKind"] !== void 0 && (typeof run["columnKind"] !== "string" || !VALID_COLUMN_KINDS.has(run["columnKind"]))) {
+      errors.push({
+        instancePath: `${runPath}/columnKind`,
+        message: `Invalid columnKind ${JSON.stringify(run["columnKind"])}; expected "utf16CodeUnits" or "unicodeCodePoints"`
+      });
+    }
     const tool = run["tool"];
     let rulesCount = 0;
     const ruleIds = /* @__PURE__ */ new Map();
@@ -892,6 +1014,20 @@ function validateSarifLog(input) {
             } else {
               ruleIds.set(rule["id"], rIdx);
             }
+            const defaultCfg = rule["defaultConfiguration"];
+            if (defaultCfg !== void 0) {
+              if (!isPlainObject(defaultCfg)) {
+                errors.push({
+                  instancePath: `${rulePath}/defaultConfiguration`,
+                  message: "defaultConfiguration must be an object when present"
+                });
+              } else if (defaultCfg["level"] !== void 0 && (typeof defaultCfg["level"] !== "string" || !VALID_LEVELS.has(defaultCfg["level"]))) {
+                errors.push({
+                  instancePath: `${rulePath}/defaultConfiguration/level`,
+                  message: `Invalid rule defaultConfiguration.level ${JSON.stringify(defaultCfg["level"])}`
+                });
+              }
+            }
           });
         }
       }
@@ -914,7 +1050,10 @@ function validateSarifLog(input) {
             if (!isPlainObject(loc)) {
               errors.push({ instancePath: `${artPath}/location`, message: "artifact.location must be an object" });
             } else if (loc["uri"] !== void 0 && (typeof loc["uri"] !== "string" || loc["uri"].trim().length === 0)) {
-              errors.push({ instancePath: `${artPath}/location/uri`, message: "artifact.location.uri must be a non-empty string when present" });
+              errors.push({
+                instancePath: `${artPath}/location/uri`,
+                message: "artifact.location.uri must be a non-empty string when present"
+              });
             }
           }
         });
@@ -989,7 +1128,10 @@ function validateSarifLog(input) {
             const phys = loc["physicalLocation"];
             if (phys !== void 0) {
               if (!isPlainObject(phys)) {
-                errors.push({ instancePath: `${locPath}/physicalLocation`, message: "physicalLocation must be an object" });
+                errors.push({
+                  instancePath: `${locPath}/physicalLocation`,
+                  message: "physicalLocation must be an object"
+                });
                 return;
               }
               const art = phys["artifactLocation"];
@@ -1035,6 +1177,10 @@ function validateSarifLog(input) {
               const reg = phys["region"];
               if (reg !== void 0) {
                 validateRegion(reg, `${locPath}/physicalLocation/region`, errors);
+              }
+              const ctxReg = phys["contextRegion"];
+              if (ctxReg !== void 0) {
+                validateRegion(ctxReg, `${locPath}/physicalLocation/contextRegion`, errors);
               }
             }
           });
@@ -1138,7 +1284,7 @@ function mergeSarifLogs(logs, options) {
           seenResults: /* @__PURE__ */ new Set(),
           results: [],
           invocations: [],
-          originalUriBaseIds: {},
+          originalUriBaseIds: /* @__PURE__ */ new Map(),
           ...run.columnKind ? { columnKind: run.columnKind } : {}
         };
         mergedRuns.set(driverKey, state);
@@ -1157,8 +1303,8 @@ function mergeSarifLogs(logs, options) {
       }
       if (run.originalUriBaseIds) {
         for (const [k, v] of Object.entries(run.originalUriBaseIds)) {
-          if (!state.originalUriBaseIds[k]) {
-            state.originalUriBaseIds[k] = structuredClone(v);
+          if (!state.originalUriBaseIds.has(k)) {
+            state.originalUriBaseIds.set(k, structuredClone(v));
           }
         }
       }
@@ -1185,6 +1331,7 @@ function mergeSarifLogs(logs, options) {
         state.invocations.push(structuredClone(inv));
       }
       for (const rawResult of run.results) {
+        const effectiveLevel = resolveEffectiveResultLevel(rawResult, run);
         const res = structuredClone(rawResult);
         const resolvedRuleId = res.ruleId ?? (res.ruleIndex !== void 0 ? run.tool.driver.rules?.[res.ruleIndex]?.id : void 0) ?? "unknown-rule";
         res.ruleId = resolvedRuleId;
@@ -1220,7 +1367,6 @@ function mergeSarifLogs(logs, options) {
             artLoc.index = artEntry.index;
           }
         }
-        const effectiveLevel = resolveEffectiveResultLevel(res, run);
         const dedupKey = computeResultDedupKey(res, effectiveLevel);
         if (deduplicate && state.seenResults.has(dedupKey)) {
           continue;
@@ -1247,8 +1393,17 @@ function mergeSarifLogs(logs, options) {
       columnKind: state.columnKind ?? "utf16CodeUnits"
     };
     if (artifacts.length > 0) run.artifacts = artifacts;
-    if (Object.keys(state.originalUriBaseIds).length > 0) {
-      run.originalUriBaseIds = state.originalUriBaseIds;
+    if (state.originalUriBaseIds.size > 0) {
+      const baseIdsObj = {};
+      for (const [k, v] of state.originalUriBaseIds.entries()) {
+        Object.defineProperty(baseIdsObj, k, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
+      }
+      run.originalUriBaseIds = baseIdsObj;
     }
     if (state.invocations.length > 0) run.invocations = state.invocations;
     if (state.automationDetails) run.automationDetails = state.automationDetails;
@@ -1271,12 +1426,33 @@ function getResultMessageText(res) {
   return msg?.text ?? msg?.id ?? "";
 }
 function computeResultDedupKey(res, effectiveLevel) {
-  const loc = res.locations?.[0]?.physicalLocation;
-  const uri = loc?.artifactLocation?.uri ?? "";
-  const line = loc?.region?.startLine ?? 0;
-  const col = loc?.region?.startColumn ?? 0;
+  const firstLoc = res.locations?.[0];
+  const phys = firstLoc?.physicalLocation;
+  const uri = phys?.artifactLocation?.uri ?? "";
+  const line = phys?.region?.startLine ?? 0;
+  const col = phys?.region?.startColumn ?? 0;
+  const byteOff = phys?.region?.byteOffset ?? -1;
+  const charOff = phys?.region?.charOffset ?? -1;
+  const addrKey = phys?.address ? `${phys.address.absoluteAddress ?? ""}:${phys.address.relativeAddress ?? ""}:${phys.address.fullyQualifiedName ?? ""}` : "";
+  const logicalKey = firstLoc?.logicalLocations ? firstLoc.logicalLocations.map((l) => `${l.fullyQualifiedName ?? l.name ?? ""}:${l.kind ?? ""}`).join(",") : "";
   const hash = res.partialFingerprints?.["primaryLocationLineHash"] ?? "";
-  return `${res.ruleId ?? res.ruleIndex ?? ""}|${effectiveLevel ?? res.level ?? "warning"}|${uri}|${line}|${col}|${hash}|${getResultMessageText(res)}`;
+  const suppressedFlag = isActivelySuppressed(res) ? "suppressed" : "active";
+  const kind = res.kind ?? "fail";
+  return JSON.stringify([
+    res.ruleId ?? res.ruleIndex ?? "",
+    effectiveLevel ?? res.level ?? "warning",
+    kind,
+    suppressedFlag,
+    uri,
+    line,
+    col,
+    byteOff,
+    charOff,
+    addrKey,
+    logicalKey,
+    hash,
+    getResultMessageText(res)
+  ]);
 }
 function sarifToGitHubAnnotations(log) {
   const lines = [];
@@ -1284,7 +1460,7 @@ function sarifToGitHubAnnotations(log) {
     const toolName = run.tool.driver.name;
     const rulesById = new Map((run.tool.driver.rules ?? []).map((r) => [r.id, r]));
     for (const res of run.results) {
-      if (res.suppressions && res.suppressions.length > 0) continue;
+      if (isActivelySuppressed(res)) continue;
       const effectiveLevel = resolveEffectiveResultLevel(res, run, rulesById);
       if (effectiveLevel === "none" || res.kind === "pass" || res.kind === "notApplicable") continue;
       const severity = effectiveLevel === "error" ? "error" : effectiveLevel === "note" ? "notice" : "warning";
@@ -1358,7 +1534,7 @@ function sarifToJUnit(log, options) {
       const col = loc?.region?.startColumn;
       const locLabel = uri ? `${uri}${line ? `:${line}` : ""}${col ? `:${col}` : ""}` : "global";
       const level = resolveEffectiveResultLevel(res, run, rulesById);
-      const isSuppressed = Boolean(res.suppressions && res.suppressions.length > 0);
+      const isSuppressed = isActivelySuppressed(res);
       if (isSuppressed) {
         cases.push({
           name: `[${effectiveRuleId}] ${locLabel}`,
@@ -1371,11 +1547,12 @@ function sarifToJUnit(log, options) {
       }
       const shouldFail = LEVEL_RANK[level] >= thresholdRank && res.kind !== "pass" && res.kind !== "notApplicable";
       if (shouldFail) {
+        const msgText = res.message?.text ?? res.message?.id ?? "";
         const detailsLines = [
           `Rule: ${effectiveRuleId}`,
           `Severity: ${level}`,
           `Location: ${locLabel}`,
-          `Message: ${res.message?.text ?? res.message?.id ?? ""}`
+          `Message: ${msgText}`
         ];
         if (loc?.region?.snippet?.text) {
           detailsLines.push(`Snippet: ${loc.region.snippet.text}`);
@@ -1387,7 +1564,7 @@ function sarifToJUnit(log, options) {
           ...line !== void 0 ? { line } : {},
           failures: [
             {
-              message: res.message?.text ?? res.message?.id ?? "",
+              message: msgText,
               type: `${level}:${effectiveRuleId}`,
               details: detailsLines.join("\n")
             }
@@ -1508,8 +1685,8 @@ var HELP = `ci-report-kit \u2014 Zero-dependency OASIS SARIF 2.1.0 & JUnit XML t
 
 Usage:
   ci-report-kit validate <file.sarif|file.xml> [--json]
-  ci-report-kit merge-sarif <input1.sarif> <input2.sarif> [...] -o <out.sarif>
-  ci-report-kit merge-junit <input1.xml> <input2.xml> [...] -o <out.xml>
+  ci-report-kit merge-sarif <input1.sarif> <input2.sarif> [...] [-o <out.sarif>]
+  ci-report-kit merge-junit <input1.xml> <input2.xml> [...] [-o <out.xml>]
   ci-report-kit sarif-to-junit <input.sarif> [-o <out.xml>] [--fail-on error|warning|note]
   ci-report-kit junit-to-sarif <input.xml> [-o <out.sarif>] [--tool <name>]
   ci-report-kit annotate <input.sarif>
@@ -1526,38 +1703,67 @@ async function runCli(argv) {
       case "validate": {
         const { inputs, bools } = parseIoArgs(rest, /* @__PURE__ */ new Set(), /* @__PURE__ */ new Set(["json"]));
         const asJson = bools.has("json");
-        const target = inputs[0];
-        if (!target) throw new Error("validate requires a file path");
-        const raw = await readFile2(target, "utf8");
-        if (raw.trimStart().startsWith("<")) {
-          const parsed = parseJUnit(raw);
-          if (asJson) {
-            process.stdout.write(
-              JSON.stringify(
-                {
-                  valid: true,
-                  format: "junit",
-                  summary: {
-                    suites: parsed.suites.length,
-                    tests: parsed.tests,
-                    failures: parsed.failures,
-                    errors: parsed.errors
-                  },
-                  errors: []
-                },
-                null,
-                2
-              ) + "\n"
-            );
-          } else {
-            process.stdout.write(
-              `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)
-`
-            );
-          }
-          return 0;
+        if (inputs.length === 0) {
+          return emitValidateFailure(asJson, "unknown", "validate requires a file path", 2);
         }
-        const json = JSON.parse(raw);
+        if (inputs.length > 1) {
+          return emitValidateFailure(
+            asJson,
+            "unknown",
+            `validate accepts exactly 1 input file, received ${inputs.length}`,
+            2
+          );
+        }
+        const target = inputs[0];
+        let raw;
+        try {
+          raw = await readFile2(target, "utf8");
+        } catch (ioErr) {
+          const msg = ioErr instanceof Error ? ioErr.message : String(ioErr);
+          return emitValidateFailure(asJson, "unknown", msg, 2);
+        }
+        const looksXml = raw.trimStart().startsWith("<") || /\.xml$/i.test(target);
+        if (raw.trimStart().startsWith("<")) {
+          try {
+            const parsed = parseJUnit(raw);
+            if (asJson) {
+              process.stdout.write(
+                JSON.stringify(
+                  {
+                    valid: true,
+                    format: "junit",
+                    summary: {
+                      suites: parsed.suites.length,
+                      tests: parsed.tests,
+                      failures: parsed.failures,
+                      errors: parsed.errors,
+                      skipped: parsed.skipped
+                    },
+                    errors: []
+                  },
+                  null,
+                  2
+                ) + "\n"
+              );
+            } else {
+              process.stdout.write(
+                `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)
+`
+              );
+            }
+            return 0;
+          } catch (xmlErr) {
+            const msg = xmlErr instanceof Error ? xmlErr.message : String(xmlErr);
+            return emitValidateFailure(asJson, "junit", msg, 2);
+          }
+        }
+        let json;
+        try {
+          json = JSON.parse(raw);
+        } catch (parseErr) {
+          const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+          return emitValidateFailure(asJson, looksXml ? "junit" : "sarif", msg, 2);
+        }
         const res = validateSarifLog(json);
         if (!res.valid) {
           if (asJson) {
@@ -1605,8 +1811,11 @@ async function runCli(argv) {
       }
       case "sarif-to-junit": {
         const { inputs, output, flags } = parseIoArgs(rest, /* @__PURE__ */ new Set(["output", "fail-on"]));
+        if (inputs.length === 0) throw new Error("sarif-to-junit requires an input SARIF file");
+        if (inputs.length > 1) {
+          throw new Error(`sarif-to-junit accepts exactly 1 input SARIF file, received ${inputs.length}`);
+        }
         const input = inputs[0];
-        if (!input) throw new Error("sarif-to-junit requires an input SARIF file");
         const rawFailOn = Object.hasOwn(flags, "fail-on") ? flags["fail-on"] : "warning";
         if (rawFailOn !== "error" && rawFailOn !== "warning" && rawFailOn !== "note") {
           throw new Error(`Invalid --fail-on value "${rawFailOn}"; expected error, warning, or note`);
@@ -1622,8 +1831,11 @@ async function runCli(argv) {
       }
       case "junit-to-sarif": {
         const { inputs, output, flags } = parseIoArgs(rest, /* @__PURE__ */ new Set(["output", "tool"]));
+        if (inputs.length === 0) throw new Error("junit-to-sarif requires an input JUnit XML file");
+        if (inputs.length > 1) {
+          throw new Error(`junit-to-sarif accepts exactly 1 input JUnit XML file, received ${inputs.length}`);
+        }
         const input = inputs[0];
-        if (!input) throw new Error("junit-to-sarif requires an input JUnit XML file");
         if (Object.hasOwn(flags, "tool") && !flags["tool"].trim()) {
           throw new Error("Flag --tool requires a non-empty tool name");
         }
@@ -1638,8 +1850,11 @@ async function runCli(argv) {
       }
       case "annotate": {
         const { inputs } = parseIoArgs(rest, /* @__PURE__ */ new Set());
+        if (inputs.length === 0) throw new Error("annotate requires a SARIF file path");
+        if (inputs.length > 1) {
+          throw new Error(`annotate accepts exactly 1 input SARIF file, received ${inputs.length}`);
+        }
         const target = inputs[0];
-        if (!target) throw new Error("annotate requires a SARIF file path");
         const sarif = await readSarifFile(target);
         const lines = sarifToGitHubAnnotations(sarif);
         if (lines.length > 0) {
@@ -1652,10 +1867,27 @@ async function runCli(argv) {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (cmd === "validate" && rest.includes("--json")) {
+      process.stdout.write(
+        JSON.stringify({ valid: false, format: "unknown", errors: [{ instancePath: "", message: msg }] }, null, 2) + "\n"
+      );
+      return 2;
+    }
     process.stderr.write(`ci-report-kit error: ${msg}
 `);
     return 2;
   }
+}
+function emitValidateFailure(asJson, format, message, exitCode) {
+  if (asJson) {
+    process.stdout.write(
+      JSON.stringify({ valid: false, format, errors: [{ instancePath: "", message }] }, null, 2) + "\n"
+    );
+  } else {
+    process.stderr.write(`ci-report-kit error: ${message}
+`);
+  }
+  return exitCode;
 }
 function normalizeArgv(args) {
   const out = [];
@@ -1682,6 +1914,9 @@ function parseIoArgs(rawArgs, allowedFlags, allowedBools = /* @__PURE__ */ new S
     if (arg === "-o" || arg === "--output") {
       if (!allowedFlags.has("output")) {
         throw new Error(`Unexpected flag "${arg}"`);
+      }
+      if (output !== void 0) {
+        throw new Error("Duplicate output flag (-o / --output)");
       }
       if (i + 1 >= args.length || !args[i + 1]) {
         throw new Error(`Flag "${arg}" requires a non-empty file path`);

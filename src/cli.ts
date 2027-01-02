@@ -12,8 +12,8 @@ const HELP = `ci-report-kit — Zero-dependency OASIS SARIF 2.1.0 & JUnit XML to
 
 Usage:
   ci-report-kit validate <file.sarif|file.xml> [--json]
-  ci-report-kit merge-sarif <input1.sarif> <input2.sarif> [...] -o <out.sarif>
-  ci-report-kit merge-junit <input1.xml> <input2.xml> [...] -o <out.xml>
+  ci-report-kit merge-sarif <input1.sarif> <input2.sarif> [...] [-o <out.sarif>]
+  ci-report-kit merge-junit <input1.xml> <input2.xml> [...] [-o <out.xml>]
   ci-report-kit sarif-to-junit <input.sarif> [-o <out.xml>] [--fail-on error|warning|note]
   ci-report-kit junit-to-sarif <input.xml> [-o <out.sarif>] [--tool <name>]
   ci-report-kit annotate <input.sarif>
@@ -33,37 +33,69 @@ export async function runCli(argv: string[]): Promise<number> {
       case 'validate': {
         const { inputs, bools } = parseIoArgs(rest, new Set(), new Set(['json']));
         const asJson = bools.has('json');
-        const target = inputs[0];
-        if (!target) throw new Error('validate requires a file path');
-        const raw = await readFile(target, 'utf8');
-        if (raw.trimStart().startsWith('<')) {
-          const parsed = parseJUnit(raw);
-          if (asJson) {
-            process.stdout.write(
-              JSON.stringify(
-                {
-                  valid: true,
-                  format: 'junit',
-                  summary: {
-                    suites: parsed.suites.length,
-                    tests: parsed.tests,
-                    failures: parsed.failures,
-                    errors: parsed.errors,
-                  },
-                  errors: [],
-                },
-                null,
-                2,
-              ) + '\n',
-            );
-          } else {
-            process.stdout.write(
-              `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)\n`,
-            );
-          }
-          return 0;
+        if (inputs.length === 0) {
+          return emitValidateFailure(asJson, 'unknown', 'validate requires a file path', 2);
         }
-        const json: unknown = JSON.parse(raw);
+        if (inputs.length > 1) {
+          return emitValidateFailure(
+            asJson,
+            'unknown',
+            `validate accepts exactly 1 input file, received ${inputs.length}`,
+            2,
+          );
+        }
+        const target = inputs[0]!;
+        let raw: string;
+        try {
+          raw = await readFile(target, 'utf8');
+        } catch (ioErr) {
+          const msg = ioErr instanceof Error ? ioErr.message : String(ioErr);
+          return emitValidateFailure(asJson, 'unknown', msg, 2);
+        }
+
+        const looksXml = raw.trimStart().startsWith('<') || /\.xml$/i.test(target);
+        if (raw.trimStart().startsWith('<')) {
+          try {
+            const parsed = parseJUnit(raw);
+            if (asJson) {
+              process.stdout.write(
+                JSON.stringify(
+                  {
+                    valid: true,
+                    format: 'junit',
+                    summary: {
+                      suites: parsed.suites.length,
+                      tests: parsed.tests,
+                      failures: parsed.failures,
+                      errors: parsed.errors,
+                      skipped: parsed.skipped,
+                    },
+                    errors: [],
+                  },
+                  null,
+                  2,
+                ) + '\n',
+              );
+            } else {
+              process.stdout.write(
+                `Valid JUnit XML: ${parsed.suites.length} suite(s), ${parsed.tests} test(s), ${parsed.failures} failure(s), ${parsed.errors} error(s)\n`,
+              );
+            }
+            return 0;
+          } catch (xmlErr) {
+            const msg = xmlErr instanceof Error ? xmlErr.message : String(xmlErr);
+            return emitValidateFailure(asJson, 'junit', msg, 2);
+          }
+        }
+
+        let json: unknown;
+        try {
+          json = JSON.parse(raw);
+        } catch (parseErr) {
+          const msg = parseErr instanceof Error ? parseErr.message : String(parseErr);
+          return emitValidateFailure(asJson, looksXml ? 'junit' : 'sarif', msg, 2);
+        }
+
         const res = validateSarifLog(json);
         if (!res.valid) {
           if (asJson) {
@@ -113,8 +145,11 @@ export async function runCli(argv: string[]): Promise<number> {
 
       case 'sarif-to-junit': {
         const { inputs, output, flags } = parseIoArgs(rest, new Set(['output', 'fail-on']));
-        const input = inputs[0];
-        if (!input) throw new Error('sarif-to-junit requires an input SARIF file');
+        if (inputs.length === 0) throw new Error('sarif-to-junit requires an input SARIF file');
+        if (inputs.length > 1) {
+          throw new Error(`sarif-to-junit accepts exactly 1 input SARIF file, received ${inputs.length}`);
+        }
+        const input = inputs[0]!;
         const rawFailOn = Object.hasOwn(flags, 'fail-on') ? flags['fail-on']! : 'warning';
         if (rawFailOn !== 'error' && rawFailOn !== 'warning' && rawFailOn !== 'note') {
           throw new Error(`Invalid --fail-on value "${rawFailOn}"; expected error, warning, or note`);
@@ -131,8 +166,11 @@ export async function runCli(argv: string[]): Promise<number> {
 
       case 'junit-to-sarif': {
         const { inputs, output, flags } = parseIoArgs(rest, new Set(['output', 'tool']));
-        const input = inputs[0];
-        if (!input) throw new Error('junit-to-sarif requires an input JUnit XML file');
+        if (inputs.length === 0) throw new Error('junit-to-sarif requires an input JUnit XML file');
+        if (inputs.length > 1) {
+          throw new Error(`junit-to-sarif accepts exactly 1 input JUnit XML file, received ${inputs.length}`);
+        }
+        const input = inputs[0]!;
         if (Object.hasOwn(flags, 'tool') && !flags['tool']!.trim()) {
           throw new Error('Flag --tool requires a non-empty tool name');
         }
@@ -148,8 +186,11 @@ export async function runCli(argv: string[]): Promise<number> {
 
       case 'annotate': {
         const { inputs } = parseIoArgs(rest, new Set());
-        const target = inputs[0];
-        if (!target) throw new Error('annotate requires a SARIF file path');
+        if (inputs.length === 0) throw new Error('annotate requires a SARIF file path');
+        if (inputs.length > 1) {
+          throw new Error(`annotate accepts exactly 1 input SARIF file, received ${inputs.length}`);
+        }
+        const target = inputs[0]!;
         const sarif = await readSarifFile(target);
         const lines = sarifToGitHubAnnotations(sarif);
         if (lines.length > 0) {
@@ -163,9 +204,32 @@ export async function runCli(argv: string[]): Promise<number> {
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (cmd === 'validate' && rest.includes('--json')) {
+      process.stdout.write(
+        JSON.stringify({ valid: false, format: 'unknown', errors: [{ instancePath: '', message: msg }] }, null, 2) +
+          '\n',
+      );
+      return 2;
+    }
     process.stderr.write(`ci-report-kit error: ${msg}\n`);
     return 2;
   }
+}
+
+function emitValidateFailure(
+  asJson: boolean,
+  format: 'junit' | 'sarif' | 'unknown',
+  message: string,
+  exitCode: number,
+): number {
+  if (asJson) {
+    process.stdout.write(
+      JSON.stringify({ valid: false, format, errors: [{ instancePath: '', message }] }, null, 2) + '\n',
+    );
+  } else {
+    process.stderr.write(`ci-report-kit error: ${message}\n`);
+  }
+  return exitCode;
 }
 
 function normalizeArgv(args: readonly string[]): string[] {
@@ -205,6 +269,9 @@ function parseIoArgs(
       if (!allowedFlags.has('output')) {
         throw new Error(`Unexpected flag "${arg}"`);
       }
+      if (output !== undefined) {
+        throw new Error('Duplicate output flag (-o / --output)');
+      }
       if (i + 1 >= args.length || !args[i + 1]!) {
         throw new Error(`Flag "${arg}" requires a non-empty file path`);
       }
@@ -230,6 +297,7 @@ function parseIoArgs(
   return { inputs, output, flags, bools };
 }
 
+/* v8 ignore next 14 */
 function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
   if (!argv1) return false;
   try {

@@ -102,7 +102,8 @@ const MAX_XML_DEPTH = 128;
  * Never resolves external DTDs or custom entities (immune to XXE and entity-expansion bombs).
  */
 export function parseXmlDocument(xml: string): XmlNode {
-  const src = xml.trim();
+  // XML 1.0 §2.11 end-of-line normalization
+  const src = xml.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   if (!src) {
     throw new Error('XML input is empty');
   }
@@ -117,7 +118,7 @@ export function parseXmlDocument(xml: string): XmlNode {
     if (lt === -1) {
       const trailing = src.slice(pos);
       if (stack.length > 0) {
-        stack[stack.length - 1]!.text += decodeXmlEntities(trailing);
+        stack[stack.length - 1]!.text += stripInvalidXml10Chars(decodeXmlEntities(trailing));
       } else if (trailing.trim().length > 0) {
         throw new Error('Unexpected text outside XML root element');
       }
@@ -127,7 +128,7 @@ export function parseXmlDocument(xml: string): XmlNode {
     if (lt > pos) {
       const chunk = src.slice(pos, lt);
       if (stack.length > 0) {
-        stack[stack.length - 1]!.text += decodeXmlEntities(chunk);
+        stack[stack.length - 1]!.text += stripInvalidXml10Chars(decodeXmlEntities(chunk));
       } else if (chunk.trim().length > 0) {
         throw new Error('Unexpected text outside XML root element');
       }
@@ -152,7 +153,7 @@ export function parseXmlDocument(xml: string): XmlNode {
       if (stack.length === 0) {
         throw new Error('CDATA section outside root element');
       }
-      stack[stack.length - 1]!.text += src.slice(lt + 9, endCdata);
+      stack[stack.length - 1]!.text += stripInvalidXml10Chars(src.slice(lt + 9, endCdata));
       pos = endCdata + 3;
       continue;
     }
@@ -167,8 +168,11 @@ export function parseXmlDocument(xml: string): XmlNode {
       continue;
     }
 
-    // DOCTYPE / declaration <!DOCTYPE ...> (skip safely without expanding entities)
+    // DOCTYPE / declaration <!DOCTYPE ...> (skip safely without expanding entities; only valid in prolog)
     if (src.startsWith('<!', lt)) {
+      if (stack.length > 0 || root !== null) {
+        throw new Error('XML declaration or DOCTYPE is not allowed inside or after the root element');
+      }
       let depth = 1;
       let cursor = lt + 2;
       let inQuote: string | null = null;
@@ -229,32 +233,43 @@ export function parseXmlDocument(xml: string): XmlNode {
       cursor++;
     }
     const tagName = src.slice(lt + 1, cursor);
-    if (!tagName) {
+    if (!tagName || /["'<=/]/.test(tagName)) {
       throw new Error(`Malformed XML tag at offset ${lt}`);
     }
 
     const attributes = Object.create(null) as Record<string, string>;
     let selfClosing = false;
+    let closedTagHeader = false;
+    let attrCount = 0;
 
     while (cursor < len) {
+      const wsStart = cursor;
       while (cursor < len && /\s/.test(src[cursor]!)) cursor++;
+      const sawWhitespace = cursor > wsStart;
+
       if (cursor >= len) {
         throw new Error(`Unterminated XML opening tag <${tagName}>`);
       }
       if (src[cursor] === '>') {
+        closedTagHeader = true;
         cursor++;
         break;
       }
       if (src.startsWith('/>', cursor)) {
         selfClosing = true;
+        closedTagHeader = true;
         cursor += 2;
         break;
+      }
+
+      if (attrCount > 0 && !sawWhitespace) {
+        throw new Error(`Missing whitespace between attributes in <${tagName}> at offset ${cursor}`);
       }
 
       const attrStart = cursor;
       while (cursor < len && !/[\s=/>]/.test(src[cursor]!)) cursor++;
       const attrName = src.slice(attrStart, cursor);
-      if (!attrName) {
+      if (!attrName || /["'<]/.test(attrName)) {
         throw new Error(`Malformed attribute in <${tagName}> at offset ${cursor}`);
       }
 
@@ -275,8 +290,20 @@ export function parseXmlDocument(xml: string): XmlNode {
       if (valEnd === -1) {
         throw new Error(`Unterminated attribute "${attrName}" in <${tagName}>`);
       }
-      attributes[attrName] = decodeXmlEntities(src.slice(valStart, valEnd));
+      const rawVal = src.slice(valStart, valEnd);
+      if (rawVal.includes('<')) {
+        throw new Error(`Unescaped "<" in attribute "${attrName}" of <${tagName}>`);
+      }
+      if (attrName in attributes) {
+        throw new Error(`Duplicate attribute "${attrName}" in <${tagName}>`);
+      }
+      attributes[attrName] = stripInvalidXml10Chars(decodeXmlEntities(rawVal));
+      attrCount++;
       cursor = valEnd + 1;
+    }
+
+    if (!closedTagHeader) {
+      throw new Error(`Unterminated XML opening tag <${tagName}>`);
     }
 
     const node: XmlNode = {

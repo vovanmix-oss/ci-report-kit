@@ -24,7 +24,9 @@ export async function sha256Hex(input: string): Promise<string> {
   let subtle: { digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } | undefined = globalThis.crypto?.subtle;
   if (!subtle && !Object.prototype.hasOwnProperty.call(globalThis, 'crypto')) {
     try {
-      const nodeCrypto = (await import('node:' + 'crypto')) as { webcrypto?: { subtle?: { digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } } };
+      const nodeCrypto = (await import('node:' + 'crypto')) as {
+        webcrypto?: { subtle?: { digest(algorithm: string, data: Uint8Array): Promise<ArrayBuffer> } };
+      };
       subtle = nodeCrypto.webcrypto?.subtle;
     } catch {
       // ignore if non-Node runtime without Web Crypto
@@ -64,54 +66,84 @@ export function computeLineFingerprint(input: LineFingerprintInput | string): st
 
 function stripFileScheme(raw: string): string {
   let s = raw.trim().replace(/^file:\/\/localhost(?=\/|$)/i, 'file://');
-  if (s.startsWith('file:///')) {
+  if (/^file:\/\/\//i.test(s)) {
     s = s.slice('file:///'.length);
     if (!/^[A-Za-z]:/.test(s)) {
       s = '/' + s;
     }
-  } else if (s.startsWith('file://')) {
+  } else if (/^file:\/\//i.test(s)) {
     s = s.slice('file://'.length);
   }
   return s;
 }
 
+function normalizeDriveLetter(pathStr: string): string {
+  return pathStr.replace(/^([A-Za-z]):(?=\/|$)/, (_, drive: string) => `${drive.toLowerCase()}:`);
+}
+
+function collapsePosixSegments(pathStr: string): { isAbsolute: boolean; drive: string; segments: string[] } {
+  let rest = pathStr;
+  let drive = '';
+  const driveMatch = /^([A-Za-z]):(?:\/|$)/.exec(rest);
+  if (driveMatch) {
+    drive = driveMatch[1]!.toLowerCase();
+    rest = rest.slice(2);
+  }
+  const isAbsolute = drive.length > 0 || rest.startsWith('/');
+  rest = rest.replace(/^\/+/, '');
+  const segments: string[] = [];
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (segments.length > 0) segments.pop();
+      continue;
+    }
+    segments.push(part);
+  }
+  return { isAbsolute, drive, segments };
+}
+
 /**
  * Normalizes a filesystem path or file:// URI into a clean relative SARIF artifact URI.
- * - Converts Windows backslashes to forward slashes
- * - Strips optional workspaceRoot prefix
+ * - Converts Windows backslashes to forward slashes and matches drive letters case-insensitively
+ * - Strips optional workspaceRoot prefix when both paths share the same root anchor
  * - Strips file:// and file://localhost/ schemes and leading ./ or /
  * - Resolves . and .. segments safely without allowing escaping above root
  */
 export function normalizeArtifactUri(rawPath: string, workspaceRoot?: string): string {
-  let cleaned = stripFileScheme(rawPath).replace(/\\/g, '/');
+  const cleanedRaw = normalizeDriveLetter(stripFileScheme(rawPath).replace(/\\/g, '/'));
+  const target = collapsePosixSegments(cleanedRaw);
+  let finalSegments = target.segments;
 
-  if (workspaceRoot) {
-    let root = stripFileScheme(workspaceRoot).replace(/\\/g, '/').replace(/\/+$/, '');
-    if (root.length > 0 && cleaned.startsWith(root + '/')) {
-      cleaned = cleaned.slice(root.length + 1);
-    } else if (cleaned === root) {
-      cleaned = '.';
-    }
-  }
+  if (workspaceRoot && workspaceRoot.trim().length > 0) {
+    const cleanedRoot = normalizeDriveLetter(stripFileScheme(workspaceRoot).replace(/\\/g, '/').replace(/\/+$/, ''));
+    const root = collapsePosixSegments(cleanedRoot);
+    // Only strip workspaceRoot when root has segments and the target matches its anchor:
+    // - If root is absolute, target must also be absolute (and share drive letter if any).
+    // - This guarantees idempotence for absolute workspaceRoot values (normalizing an already-relative URI will not re-strip).
+    const anchorMatches = root.isAbsolute
+      ? target.isAbsolute && (root.drive === '' || target.drive === '' || root.drive === target.drive)
+      : !target.isAbsolute;
 
-  // Strip Windows drive prefix if still absolute
-  cleaned = cleaned.replace(/^[A-Za-z]:\//, '');
-  cleaned = cleaned.replace(/^\/+/, '');
-
-  const parts = cleaned.split('/');
-  const resolved: string[] = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') {
-      if (resolved.length > 0) {
-        resolved.pop();
+    if (anchorMatches && root.segments.length > 0 && target.segments.length >= root.segments.length) {
+      let prefixMatch = true;
+      for (let i = 0; i < root.segments.length; i++) {
+        const rs = root.segments[i]!;
+        const ts = target.segments[i]!;
+        const same = root.drive || target.drive ? rs.toLowerCase() === ts.toLowerCase() : rs === ts;
+        if (!same) {
+          prefixMatch = false;
+          break;
+        }
       }
-      continue;
+      if (prefixMatch) {
+        finalSegments = target.segments.slice(root.segments.length);
+      }
     }
-    resolved.push(encodeUriSegment(part));
   }
 
-  return resolved.length > 0 ? resolved.join('/') : 'unknown';
+  const encoded = finalSegments.map(encodeUriSegment);
+  return encoded.length > 0 ? encoded.join('/') : 'unknown';
 }
 
 function encodeUriSegment(segment: string): string {
